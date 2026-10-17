@@ -1,4 +1,4 @@
-"""Runs the whole Milestone 1 pipeline in order. Owner: Team Lead.
+"""Runs the whole Milestone 1 pipeline in order. Owner: Ghaydaa (Team Lead).
 Filled in step by step as each module is finished."""
 import argparse
 

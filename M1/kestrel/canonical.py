@@ -1,2 +1,2 @@
 """Assemble the canonical activity table and the rejects table.
-Owner: Team Lead"""
+Owner: Ghaydaa (Team Lead)"""
