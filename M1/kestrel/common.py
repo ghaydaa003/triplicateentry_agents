@@ -1,4 +1,4 @@
-"""Shared helpers for the Kestrel M1 pipeline. Owned by the Team Lead.
+"""Shared helpers for the Kestrel M1 pipeline. Owned by Ghaydaa (Team Lead).
 Everyone imports from here; nobody edits it without telling the team."""
 from __future__ import annotations
 
