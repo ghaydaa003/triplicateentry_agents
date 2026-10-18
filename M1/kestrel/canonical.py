@@ -75,6 +75,9 @@ def activity_to_canonical(acc: pd.DataFrame, sessions: pd.DataFrame,
         "cost_usd": cost_usd if cost_usd is not None else pd.NA,
         "quality_flags": acc["quality_flags"],
     }, index=acc.index)
+    if policy_version is not None:   # rulebook unknown (e.g. ag_019 -> sp_missing_profile): flag, never guess
+        out["quality_flags"] = add_flag(out["quality_flags"], pd.Series(policy_version, index=acc.index).isna(),
+                                        "no_effective_policy")
     if policy_violation is not None:
         out["risk_indicators"] = add_flag(out["risk_indicators"], policy_violation.fillna(False).astype(bool),
                                           "policy_violation")
