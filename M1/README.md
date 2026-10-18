@@ -11,34 +11,59 @@ This project cleans the 9 Kestrel batch files (parquet, CSV, nested JSON, syslog
 **You need:** Git, Python 3.11+, and Docker Desktop (running).
 
 ```bash
-git clone <this repo>
-cd M1
+git clone https://github.com/ghaydaa003/triplicateentry_agents.git
+cd triplicateentry_agents/M1
 
 # 1. virtual environment + packages
 python -m venv .venv
+#   Windows: if `python` is not found or is not 3.11+, use:  py -3.11 -m venv .venv
 #   Windows:   .venv\Scripts\activate
 #   Mac/Linux: source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+```
 
-# 2. raw data: unzip kestrel-telemetry-pack-v1.zip so the files sit directly in data/raw/
-#    (data/raw/agent_activity.parquet, data/raw/agents.csv, ...)
+> Use `python -m pip`, not plain `pip`: on some Windows machines the `pip.exe` shortcut fails with
+> `ERROR: unknown command ...\.venv\Scripts\pip.exe`.
 
-# 3. database
+**2. Raw data.** The zip `kestrel-telemetry-pack-v1.zip` contains one folder, `kestrel-telemetry-pack-v1/`.
+The pipeline needs the files **directly** in `data/raw/` (e.g. `data/raw/agent_activity.parquet`), so move them up one level:
+
+```powershell
+# Windows (PowerShell), from the M1 folder
+Expand-Archive "<path>\kestrel-telemetry-pack-v1.zip" -DestinationPath data\raw -Force
+Move-Item data\raw\kestrel-telemetry-pack-v1\* data\raw\
+Remove-Item data\raw\kestrel-telemetry-pack-v1
+dir data\raw
+```
+```bash
+# Mac/Linux, from the M1 folder
+unzip "<path>/kestrel-telemetry-pack-v1.zip" -d data/raw
+mv data/raw/kestrel-telemetry-pack-v1/* data/raw/ && rmdir data/raw/kestrel-telemetry-pack-v1
+ls data/raw
+```
+
+**3. Database** (Docker Desktop must be running):
+```bash
 docker compose up -d postgres adminer
+docker compose ps        # wait until postgres shows (healthy)
+```
 
-# 4. pipeline: clean all sources, build the tables, load PostgreSQL
+**4. Pipeline:** clean all sources, build the tables, load PostgreSQL:
+```bash
 python run_pipeline.py --load-postgres
 ```
 
 To run without a database, use `python run_pipeline.py`. To run the pipeline inside Docker, use `docker compose --profile pipeline up pipeline`.
 
-The full run takes about 2–3 minutes. To produce `docs/metrics.md`, run `notebooks/02_metrics.ipynb` after the pipeline.
+The full run takes about 2–3 minutes. To start from an empty database (e.g. when re-testing), run `docker compose down -v` first; it deletes only the loaded tables, which the pipeline rebuilds. To produce `docs/metrics.md`, run `notebooks/02_metrics.ipynb` after the pipeline.
 
 **Adminer:** http://localhost:8080. Log in with System `PostgreSQL`, Server `postgres`, and user / password / database `kestrel`.
 
 ---
 
 ## 2. What a correct run prints
+
+Verified by a clean-clone test (fresh clone, new virtual environment, empty database) on 18 Oct 2026: all numbers below were reproduced exactly.
 
 Every source is checked for conservation: **read = accepted + rejected**.
 
@@ -48,7 +73,8 @@ Every source is checked for conservation: **read = accepted + rejected**.
 | network_flows.csv | 42,308 | 84 |
 | sandbox_audit.log | 183,477 | 528 |
 | siem_alerts.json | 3,754 | 0 |
-| reference files + policies | see run output | 2 |
+| tools.csv / agents.csv | 17 / 21 | 1 / 1 |
+| tenants.csv / model_pricing.csv / sandbox_policies.json | 6 / 5 / 10 | 0 |
 | **All sources** | | **13,591** of 1,167,964 read (1.16%) |
 
 - `canonical_activity`: **1,154,314 rows**. The activity_id is unique across all sources.
