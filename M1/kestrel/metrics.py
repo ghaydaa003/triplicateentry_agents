@@ -82,9 +82,12 @@ def correlation_coverage(summary: dict | None) -> list[dict]:
                      "Pending: provided by Mariam Nehad's correlate_siem summary.")]
     m, total = summary["matched"], summary["total"]
     pol = (f"Matched / ALL alerts (Appendix A: 'SIEM alerts matched to a session'). Rule: same "
-           f"source ip, destination ip and port, |time difference| <= {summary['window_s']} s. "
-           f"Ambiguous ({summary['ambiguous']:,}) and unmatched ({summary['unmatched']:,}) are not "
-           "counted as matched.")
+           f"source ip, destination ip and port, |time difference| <= {summary['window_s']} s; exactly one "
+           f"candidate session = matched. Ambiguous ({summary['ambiguous']:,}) and unmatched "
+           f"({summary['unmatched']:,}) are not counted as matched.")
+    if summary.get("coverage_excl_external") is not None:
+        pol += (f" Second number: {round(100 * summary['coverage_excl_external'], 2)}% when alerts whose source "
+                "IP never appears in the flows (activity outside the platform, cannot match) are excluded.")
     return [_row("8b. SIEM correlation coverage %", _pct(m, total), m, total, pol)]
 
 
