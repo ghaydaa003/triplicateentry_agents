@@ -88,3 +88,21 @@ def sensitivity(alerts: pd.DataFrame, flows: pd.DataFrame,
                 windows: tuple = (5, 30, 60, 120, 300)) -> pd.DataFrame:
     """Matched / ambiguous / unmatched for several windows, to show N is not arbitrary."""
     return pd.DataFrame([correlate_siem(alerts, flows, w)[1] for w in windows])
+
+
+def save_clean_outputs(flows: pd.DataFrame | None = None, sandbox: pd.DataFrame | None = None,
+                       siem: pd.DataFrame | None = None, matches: pd.DataFrame | None = None,
+                       folder=None) -> dict:
+    """Save my per-source clean tables to data/interim (the evidence behind the canonical rows).
+
+    Files: flows_clean, sandbox_clean, siem_clean, siem_matches (.parquet, via common.save).
+    Pass only the ones you have. Returns {name: path}.
+    """
+    from kestrel import common as c
+    folder = folder or c.INTERIM_DIR
+    out = {}
+    for name, df in [("flows_clean", flows), ("sandbox_clean", sandbox),
+                     ("siem_clean", siem), ("siem_matches", matches)]:
+        if df is not None:
+            out[name] = c.save(df.reset_index(drop=True), name, folder=folder)
+    return out
