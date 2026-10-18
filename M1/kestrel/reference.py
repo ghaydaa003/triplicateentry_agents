@@ -227,3 +227,110 @@ def before_launch_mask(df: pd.DataFrame, agent_sk: pd.Series, dim_agent: pd.Data
     (for the quality flag event_before_launch)."""
     launch = agent_sk.map(dim_agent.set_index("agent_sk")["valid_from_utc"])
     return (df[time_col] < launch).fillna(False)
+# ---------- tools ----------
+TOOL_ENUMS = {
+    "tool_category": {"retrieval", "database", "shell", "network", "filesystem", "messaging", "code_exec"},
+    "risk_tier":     {"low", "medium", "high", "critical"},
+}
+
+
+def load_tools(path):
+    """Read tools.csv. Returns (accepted, rejects).
+    Natural key (tool_id, tool_version). Exact duplicate rows: first copy kept,
+    the other rejected as DUPLICATE_EVENT_ID (H-08). Each version keeps its own
+    tool_category (H-10). Invalid enums -> null + flag."""
+    raw = _read_csv_raw(path)
+    rejected, rejects = _key_rejects(raw, ["tool_id", "tool_version"], "tools.csv")
+
+    df = raw.loc[~rejected].copy()
+    flags = pd.Series(pd.NA, index=df.index, dtype="string")
+    for col in ["tool_id", "tool_name", "owner_team"]:
+        df[col] = _clean_text(df[col])
+    df["tool_id"] = df["tool_id"].str.lower()
+    df["tool_name"] = df["tool_name"].str.lower()
+    df["tool_version"] = normalize_version(df["tool_version"])
+    flags = common.add_flag(flags, ~df["tool_version"].str.fullmatch(r"\d+\.\d+\.\d+").fillna(False),
+                            "invalid_semver")
+    for col, allowed in TOOL_ENUMS.items():
+        df[col], flags = _norm_enum(df[col], allowed, flags, col)
+    df["requires_approval"], flags = _to_bool(df["requires_approval"], flags, "requires_approval")
+    df["quality_flags"] = flags
+
+    assert len(df) + len(rejects) == len(raw), "conservation check failed"
+    return df.reset_index(drop=True), rejects
+
+
+def resolve_tool(df: pd.DataFrame, tools: pd.DataFrame, col: str = "tool_id",
+                 version_col: str = "tool_version") -> pd.DataFrame:
+    """Map what activity wrote in `col` to a real (tool_id, tool_version) (finding H-09).
+    Order: 1) already a tool_id+version; 2) a tool_name+version (e.g. http_get 1.1.0
+    -> tl_web_fetch 1.1.0); 3) a tool_name alone (names are unique per tool);
+    4) unknown -> original value kept, tool_known=False.
+    Returns columns: tool_id, tool_version, tool_alias_resolved, tool_known."""
+    val = _clean_text(df[col]).str.lower()
+    ver = normalize_version(df[version_col])
+    by_id = set(zip(tools["tool_id"], tools["tool_version"]))
+    by_name_ver = {(r.tool_name, r.tool_version): r.tool_id for r in tools.itertuples()}
+    by_name = tools.drop_duplicates("tool_name").set_index("tool_name")["tool_id"].to_dict()
+    known_ids = set(tools["tool_id"])
+
+    out_id, alias, known = [], [], []
+    for x, v in zip(val, ver):
+        if pd.isna(x):
+            out_id.append(pd.NA); alias.append(False); known.append(False)
+        elif (x, v) in by_id or x in known_ids:
+            out_id.append(x); alias.append(False); known.append(True)
+        elif (x, v) in by_name_ver:
+            out_id.append(by_name_ver[(x, v)]); alias.append(True); known.append(True)
+        elif x in by_name:
+            out_id.append(by_name[x]); alias.append(True); known.append(True)
+        else:
+            out_id.append(x); alias.append(False); known.append(False)
+    return pd.DataFrame({"tool_id": pd.array(out_id, dtype="string"), "tool_version": ver,
+                         "tool_alias_resolved": alias, "tool_known": known}, index=df.index)
+# ---------- model pricing ----------
+PRICING_COLUMNS = [
+    "model_id", "model_family", "input_price_per_1k", "output_price_per_1k", "currency",
+    "effective_from", "effective_to", "effective_from_utc", "effective_to_utc",
+    "effective_end_utc", "_line", "quality_flags",
+]
+
+
+def load_model_pricing(path):
+    """Read model_pricing.csv. Returns (accepted, rejects).
+    Key (model_id, effective_from): empty/duplicate -> rejected.
+    Missing price -> kept as null + flag missing_price (H-11).
+    effective_to_utc keeps the file's value; effective_end_utc is the end actually
+    used: where the next price of the same model begins (flag effective_to_inferred, H-12).
+    Empty end = still valid."""
+    raw = _read_csv_raw(path)
+    rejected, rejects = _key_rejects(raw, ["model_id", "effective_from"], "model_pricing.csv")
+
+    df = raw.loc[~rejected].copy()
+    flags = pd.Series(pd.NA, index=df.index, dtype="string")
+    df["model_id"] = _clean_text(df["model_id"]).str.lower()
+    df["model_family"] = _clean_text(df["model_family"])
+    df["currency"] = _clean_text(df["currency"]).str.upper()
+    flags = common.add_flag(flags, (df["currency"] != "USD").fillna(True), "invalid_currency")
+
+    for col in ["input_price_per_1k", "output_price_per_1k"]:
+        p = pd.to_numeric(df[col], errors="coerce")
+        bad = p.notna() & (p < 0)
+        df[col] = p.where(~bad)
+        flags = common.add_flag(flags, bad, f"invalid_{col}")
+    flags = common.add_flag(flags, df["input_price_per_1k"].isna() | df["output_price_per_1k"].isna(),
+                            "missing_price")
+
+    df["effective_from_utc"] = common.parse_to_utc(df["effective_from"])
+    df["effective_to_utc"] = common.parse_to_utc(df["effective_to"])
+    flags = common.add_flag(flags, df["effective_from_utc"].isna(), "malformed_effective_from")
+    df["quality_flags"] = flags
+
+    df = df.sort_values(["model_id", "effective_from_utc"])
+    next_from = df.groupby("model_id")["effective_from_utc"].shift(-1)
+    inferred = next_from.notna() & (df["effective_to_utc"].isna() | (df["effective_to_utc"] > next_from))
+    df["effective_end_utc"] = df["effective_to_utc"].where(~inferred, next_from)
+    df["quality_flags"] = common.add_flag(df["quality_flags"], inferred, "effective_to_inferred")
+
+    assert len(df) + len(rejects) == len(raw), "conservation check failed"
+    return df[PRICING_COLUMNS].reset_index(drop=True), rejects
