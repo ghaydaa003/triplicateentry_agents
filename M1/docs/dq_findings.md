@@ -1,8 +1,6 @@
 # Data-quality findings (all sources)
 
-Compiled from `docs/parts/lead.md`, `hesham.md`, `nehad.md`. ID prefix = owner (L- Lead, H- Hesham, N- Nehad). Sorted by file.
-
-## agent_activity.parquet
+Compiled from `docs/parts/lead.md`, `hesham.md`, `nehad.md`. ID prefix = owner (L- Lead, H- Hesham, N- Nehad). One table, sorted by file.
 
 | ID | File | Problem | How detected | Decision | Rows |
 |---|---|---|---|---|---|
@@ -34,28 +32,13 @@ Compiled from `docs/parts/lead.md`, `hesham.md`, `nehad.md`. ID prefix = owner (
 | L-26 | agent_activity.parquet | no negative lateness (nothing received before it happened) | count lateness < 0 (section 10) | no action; clocks consistent | 0 |
 | L-27 | agent_activity.parquet | file is not sorted by event_time | is_monotonic_increasing = False (section 10) | always sort by event_time_utc, never rely on file order | all rows |
 | L-28 | agent_activity.parquet | data skew: tn_001 = 61.7% of rows; agent ag_004 = 47.3% of rows | value_counts per tenant and agent (section 11) | no action in M1; note for M2 Spark partitioning | - |
-
-## agents.csv
-
-| ID | File | Problem | How detected | Decision | Rows |
-|---|---|---|---|---|---|
 | H-05 | agents.csv | Natural key (agent_id, release_version) duplicated once the version is normalised: ag_007 "2.3.1" (row 12) and "v2.3.1" (row 21). The copies conflict on agent_name format and autonomy_level (semi_autonomous vs autonomous) | Duplicate check as written = 0; after stripping a leading "v" = 2 rows | Keep row 12: plain semver like all 21 other rows, name style matches every other agent, autonomy matches ag_007 2.2.0. Row 21 → rejects (duplicate natural key). Activity rows written "v2.3.1" (1,971) map to the same agent_sk as 2.3.1 | 1 rejected |
 | H-06 | agents.csv + activity | Leading "v" on versions is a systematic variant: "v2.3.1" in agents.csv; "v2.3.1" (1,971 rows) and "v2.2.0" (354 rows) in activity | Semver regex on agents.csv → 1 row; Lead's version counts for ag_007 | Versions are normalised (leading v/V stripped) before every lookup: in agents cleaning AND inside resolve_agent_sk | 1 + 2,325 activity rows |
 | H-07 | agents.csv | sandbox_profile_id "sp_missing_profile" (ag_019 0.9.0) does not exist in sandbox_policies.json | FK check against the 6 profile ids → 1 row | Keep the agent (50,010 activity rows / 6,212 sessions would otherwise become UNKNOWN_AGENT_ID), flag unknown_sandbox_profile. Its activity gets no policy version (flag no_effective_policy) and is_policy_violation = null (cannot be judged),  No flow belongs to an ag_019 session (Nehad: 0 flows with no effective policy), so H-07 does not affect egress results. | 1 |
 | H-14 | agents.csv + activity | All 7 versions marked is_deprecated = true still have traffic (largest: ag_004 3.0.1, 143,606 rows / 13,003 sessions) | Lead's counts per deprecated version | Keep all; nothing rejected. is_deprecated is today's snapshot, not history; which version was current when is given by launch dates (Type-2 validity windows in build_dim_agent) | 7 versions |
-
-## model_pricing.csv
-
-| ID | File | Problem | How detected | Decision | Rows |
-|---|---|---|---|---|---|
 | H-11 | model_pricing.csv | mdl_kst_nano_1 has no input or output price (both empty) | Empty/numeric/positive check per price column → 1 row empty, 0 non-numeric, 0 non-positive | Keep row, flag missing_price. Nano turns kept with cost_usd = null (missing price ≠ free). 28,846 turns (≈7% of LLM turns) cannot be costed; affects ag_008, ag_031 | 1 + 28,846 turns |
 | H-12 | model_pricing.csv | effective_to empty on all 5 rows, so mdl_kst_pro_1's 2026-01-01 price never ends and overlaps its 2026-03-01 price | Sort by (model_id, effective_from), compare each row's end with the next row's start → 1 overlapping row | A price ends where the next price of the same model begins: pro_1 Jan price ends 2026-03-01; flag effective_to_inferred. Same rule as merge_asof (latest effective_from ≤ turn time) | 1 |
 | H-13 | model_pricing.csv | Two models are priced only from partway through the data period: nano from 2026-02-01, pro_2 from 2026-03-01 | Earliest effective_from per model vs period start 2026-01-31 | Turns before their model's first price: cost_usd null, flag no_effective_price. pro_2 agents launched after 2026-03-01. Exact count of affected turns to be read from the cost function's flag count | 2 |
-
-## network_flows.csv
-
-| ID | File | Problem | How detected | Decision | Rows |
-|---|---|---|---|---|---|
 | N-01 | network_flows.csv | Flows whose `session_id` does not exist in agent_activity. All come from one unknown sandbox `sbx_7777` (src_ip `10.20.99.9`), one flow per fake session `ss_7000xx` | `~session_id.isin(activity sessions)` | Reject as `ORPHAN_EVENT`: no accepted session.start exists for these sessions (official definition). Confirmed by Lead: not in activity, not even among rejected rows | 84 |
 | N-02 | network_flows.csv | `dst_host` empty: all RDP/SSH/SMB flows (2,088) plus HTTPS flows to a raw IP (1,426) | `(dst_host == "").sum()`, crosstab by protocol | Split into N-03 (fillable) and N-27 (true direct-IP connections) | 3,514 |
 | N-03 | network_flows.csv | Every `dst_ip` maps to exactly one `dst_host` and back (11 pairs, 0 exceptions), so blank hosts whose IP appears elsewhere can be recovered | Group named flows by (dst_ip, dst_host): max hosts per IP = 1, max IPs per host = 1 | Fill `dst_host` from the IP→host map; flag `dst_host_inferred`. The log is only a cross-check (N-15) | 1,192 |
@@ -64,11 +47,6 @@ Compiled from `docs/parts/lead.md`, `hesham.md`, `nehad.md`. ID prefix = owner (
 | N-21 | network_flows.csv | Each flow sits right after its tool.call: median +0.34 s, 95% ≤ 0.55 s, none > 60 s | Nearest `tool.call` in the same session | None: confirms `flow_time` is UTC; justifies flows as the reference clock | 42,247 |
 | N-27 | network_flows.csv | Blank `dst_host` that cannot be filled: connections made straight to an IP with no website name: internal `10.20.x.x` and `203.0.113.47` | IP not in the IP→host map | Keep null (empty is the true value); flag `direct_ip_connection`. Also a rogue-behaviour signal (internal scanning). Egress check: an IP can never match a hostname allowlist, so `egress_violation` = **True** (Hesham, option B; no extra flag from him) | 2,322 (2,088 to `10.20.x.x` + 234 to `203.0.113.47`) |
 | N-31 | network_flows.csv + sandbox_policies.json | Half of all flow violations come from one rule: `sp_ops_elevated` v4 has no network block, so all its 3,718 flows are violations. Total 7,458 violations (17.6% of 42,308 flows); 3,740 from other versions; 0 unknown (ag_019 makes no flows). By profile: coding v1 565, ops_elevated v4 3,718, research v3 2,447, support v1 360, support v2 368 | Hesham's `attach_policy_version` + `egress_violation` on accepted flows; crosstab profile × version | None (reported; shared with Hesham's H-16). Log cross-check: 3,705 ALLOW + `NO_NETWORK_POLICY` lines vs 3,718 v4 flows | 7,458 |
-
-## sandbox_audit.log
-
-| ID | File | Problem | How detected | Decision | Rows |
-|---|---|---|---|---|---|
 | N-06 | sandbox_audit.log | Lines cut off mid-line (missing keys; length 60–171 vs ≥171 for good lines) | Regex + all 7 keys required; 524 fail | Reject: `UNPARSEABLE_RECORD`, raw line kept in `raw_payload` | 524 |
 | N-07 | sandbox_audit.log | Exact duplicate lines (at-least-once delivery) | `log.duplicated("_raw")` | Keep first; reject copies as `DUPLICATE_EVENT_ID`. The log has no PK, so the natural key is the whole line (time + host + all key=value fields); `record_key` = line number | 4 |
 | N-08 | sandbox_audit.log | `policy_version = -` (null marker) | `(policy_version == "-").sum()` | Keep; store null (`-` is the syslog null marker); do not reject. Cause found in N-23 | 2,446 |
@@ -87,39 +65,19 @@ Compiled from `docs/parts/lead.md`, `hesham.md`, `nehad.md`. ID prefix = owner (
 | N-28 | sandbox_audit.log | Earliest converted log time is 2026-01-30 23:59:28 UTC, about 1 minute before the data window (2026-01-31) | `log_time_utc.min()` after −2 h | Keep: small per-host clock drift (log vs flow differ by ≤ 91 s, method step 8), not a wrong offset | 1 |
 | N-30 | sandbox_audit.log | Every `ALLOW` + `WILDCARD_MATCH_UNVERIFIED` line is really a violation. Targets: `203.0.113.47:443` (148), `paste.unclassified.example:443` (147), `drop.exfil-host.example:443` (130); none is on the `sp_research_std` (341 lines) or `sp_coding_std` (84 lines) allowlist. The sandbox claimed an unchecked wildcard match and let possible exfiltration through | Re-check with Hesham's `egress_violation` (violations rose by exactly 425); `value_counts(target)` and profile | `is_policy_violation` = True; risk `policy_violation`. Strong rogue signal for M3 detection | 425 |
 | N-32 | sandbox_audit.log | Hesham's validity-window version equals the log's own `policy_version` on every line (v4 87,472 · v3 49,426 · v1 36,321 · v2 7,812); only ag_019's 2,446 lines have none | Counts after wiring `attach_policy_version` | None: confirms N-25 in code. `policy_version_applied` comes from Hesham's join; the log value is only a cross-check | 181,031 |
-
-## sandbox_policies.json
-
-| ID | File | Problem | How detected | Decision | Rows |
-|---|---|---|---|---|---|
 | H-15 | sandbox_policies.json | sp_research_std v2 (2026-01-01 → 02-01) and v3 (2026-01-25 → open) overlap for 7 days; 1 day (2026-01-31 → 02-01) lies inside the data period. v3 adds tl_summarize and research.marketwire.example, removes nothing | Sort versions per profile, compare each end with the next start → 4 pairs: 3 touch, 1 overlap, 0 gaps; overlap clipped to the data period = 1 day | Higher version applies during an overlap: v2's valid_to clipped to 2026-01-25; records in the window flagged policy_overlap. Justified by evidence: version numbers increase with start time in every profile (0 exceptions). Effect is bounded: only tl_summarize calls and marketwire flows by research-profile agents (ag_007, ag_021, ag_030) on 2026-01-31 | 2 |
 | H-16 | sandbox_policies.json | sp_ops_elevated v4 (from 2026-02-15) has no network block. Contradiction: v4 newly allows tl_web_fetch while allowing no egress | Key count: network present in 9 of 10 objects; v4 vs v3 comparison | Rule applied as documented (Dataset Description 3.4): no network block = no egress. Effect (Nehad, egress_violation on 42,308 accepted flows): 3,718 flows under v4, all violations = 49.9% of the 7,458 egress violations (17.6% of flows; 8.8% without v4). Cross-check: sandbox log has 3,705 ALLOW lines with reason NO_NETWORK_POLICY, so the sandbox let through traffic the policy forbids (see Nehad's N-13). Affects ag_004 (3.0.1 and 3.0.2) | 1 policy version, 3,718 flows |
 | H-17 | sandbox_policies.json + tools.csv | 4 of 12 tools are allowed by no policy version: tl_net_probe, tl_file_read, tl_calendar, tl_ticket_lookup | Union of allowed_tools over all 10 versions (8 tools) vs tool_ids in tools.csv | No special handling: tool_violation marks every call to them as a violation. Activity (Lead): tl_net_probe 2,086 calls and tl_file_read 1,060 calls are violations under every profile; calendar and ticket_lookup are never called | 4 |
-
-## siem_alerts.json
-
-| ID | File | Problem | How detected | Decision | Rows |
-|---|---|---|---|---|---|
 | N-16 | siem_alerts.json | Mixed timezones, one per source: corp-siem `+02:00`, egress-proxy `+03:00`, cloud-ids `−05:00` | Offset suffix × source_system crosstab | Convert each with its own offset to UTC (`parse_to_utc`) | 3,754 |
 | N-17 | siem_alerts.json | Alerts from `10.44.*` (all cloud-ids) — that address range never appears in the flows | `source_ip.isin(flows.src_ip)` | Keep; `session_id` null; flag `uncorrelated_external`. Not forced (activity outside the platform) | 1,251 |
-| N-18 | siem_alerts.json | Alerts arrive after the flow: median gap ≈ 22 s, 90% ≤ 41 s, tail to ≈ 393 s | Nearest-flow gap distribution + histogram | Correlation window **N = 60 s** (agreed with Lead; see policy below) | 2,503 |
+| N-18 | siem_alerts.json | Alerts arrive after the flow: median gap ≈ 22 s, 90% ≤ 41 s, tail to ≈ 393 s | Nearest-flow gap distribution + histogram | Correlation window **N = 60 s** (agreed with Lead; method in data_dictionary.md, correlation policy) | 2,503 |
 | N-19 | siem_alerts.json | Ambiguous alert: candidate flows from 2+ sessions inside N | Distinct sessions per alert within 60 s | Keep all candidates; `session_id` null; flag `ambiguous_correlation` | 1 |
 | N-20 | siem_alerts.json | Checked and clean: no duplicate `alert_id`, no nulls, confidence in 0.20–0.95, all IPs valid, all nested objects have the same shape | Cells 3.0–3.2 | Flatten `destination.*` and `technique.*`; no other change | 3,754 |
 | N-29 | siem_alerts.json | Alerts whose source IP is known in the flows, but with no flow inside 60 s | Unmatched (1,318) minus external (1,251) | Keep; `session_id` null; flag `unmatched_alert` (late alarms in the tail of the gap distribution) | 67 |
-
-## tenants.csv
-
-| ID | File | Problem | How detected | Decision | Rows |
-|---|---|---|---|---|---|
 | H-01 | tenants.csv | Same company under two tenant_ids: tn_003 "NILEBANK Ltd." and tn_004 "nilebank" (same industry, tier, region, onboarded_at, security_contact) | Name simplified (lowercase, punctuation and "Ltd" removed) → 2 rows collide. Activity counts (Lead): tn_003 = 124,284 rows, tn_004 = 0 | tn_003 is canonical. tn_004 kept with canonical_tenant_id = tn_003 and flag duplicate_entity; any tn_004 reference is mapped to tn_003 | 2 |
 | H-02 | tenants.csv | region "eu-central-9" not in allowed enum | `isin(allowed)` check → 1 row (tn_005) | Keep row, region set to null, flag invalid_region. Not rejected: tn_005 has 10,228 sessions that would become UNKNOWN_TENANT_ID | 1 |
 | H-03 | tenants.csv | security_contact empty | empty-value count per column → 1 (tn_005) | Keep, null, flag missing_security_contact | 1 |
 | H-04 | tenants.csv | tn_006 is_active = false but has activity | value check + Lead's count: 15,043 rows / 2,065 sessions | Keep unchanged; reported. No deactivation date exists, so traffic cannot be judged as after deactivation | 1 |
-
-## tools.csv
-
-| ID | File | Problem | How detected | Decision | Rows |
-|---|---|---|---|---|---|
 | H-08 | tools.csv | Natural key (tool_id, tool_version) duplicated: tl_vector_search 2.0.1 appears twice | duplicated(key) → 2 rows; duplicated() on all columns → same 2 rows, so the copies are fully identical | Keep the first copy; the second → rejects (duplicate natural key). Without this, the 29,987 tool calls using this version would each match twice in a join | 1 rejected |
 | H-09 | tools.csv + activity | One tool under three names: tl_web_fetch is "web_fetch" (1.2.0), "http_get" (1.1.0), "webfetch" (1.0.0); activity uses "http_get" (490) and "webfetch" (488) as tool_id | groupby(tool_id).tool_name.nunique() → 3; names used by >1 tool_id = 0 (mapping unambiguous); Lead: each name appears with the exact version of its tools.csv row | resolve_tool maps (tool_name, tool_version) → (tool_id, tool_version). Without it, 978 calls would be unknown tools or false policy violations | 3 + 978 activity rows |
 | H-10 | tools.csv | tool_category differs between versions: tl_code_exec "code_exec" (0.9.1) vs "shell" (0.9.0) | groupby(tool_id).tool_category.nunique() → 2 | Each version keeps its own category. No real impact: activity uses only 0.9.1 (5,695 calls); 0.9.0 is never used | 2 |
