@@ -45,7 +45,7 @@ def main():
     save(acc, "activity_accepted", INTERIM_DIR)
     save(rej, "activity_rejects", INTERIM_DIR)
 
-    sessions = build_sessions(acc)
+    sessions = build_sessions(acc, agents)
     save(sessions, "sessions", INTERIM_DIR)
     print(f"\nsessions: {len(sessions):,} | terminal: {int(sessions['is_terminal'].sum()):,}"
           f" | trace complete: {int(sessions['is_trace_complete'].sum()):,}")

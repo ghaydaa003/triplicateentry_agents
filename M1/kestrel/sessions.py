@@ -13,7 +13,7 @@ import pandas as pd
 TERMINAL_TYPES = {"session.end", "session.error"}
 
 SESSION_COLUMNS = [
-    "session_id", "tenant_id", "agent_id", "release_version", "task_id", "task_category",
+    "session_id", "tenant_id", "agent_id", "release_version", "sandbox_profile_id", "task_id", "task_category",
     "expected_tool_categories", "start_time_utc", "end_time_utc", "terminal_type",
     "terminal_status", "sandbox_instance_ids", "n_events", "n_llm_turns", "n_tool_calls",
     "max_sequence_number", "has_sequence_gap", "is_terminal", "is_trace_complete",
@@ -21,8 +21,13 @@ SESSION_COLUMNS = [
 ]
 
 
-def build_sessions(acc: pd.DataFrame) -> pd.DataFrame:
+def build_sessions(acc: pd.DataFrame, agents: pd.DataFrame | None = None) -> pd.DataFrame:
     """One row per session_id found in the accepted activity rows.
+
+    sandbox_profile_id  the rulebook of the session's agent version, looked up in agents.csv
+                        on (agent_id, release_version) with a leading 'v' removed on both sides.
+                        Kept as written even if the profile does not exist (e.g. sp_missing_profile);
+                        the policy functions decide what to do with it.
 
     is_terminal        the session has an accepted session.end or session.error
     terminal_status    'ok' or 'error', taken from the terminal row
@@ -60,6 +65,12 @@ def build_sessions(acc: pd.DataFrame) -> pd.DataFrame:
                              "status": "terminal_status", "latency_ms": "terminal_latency_ms"}))
 
     s = base.join(start).join(term)
+    s["sandbox_profile_id"] = pd.NA
+    if agents is not None:
+        a = agents.assign(rv=agents["release_version"].astype(str).str.strip().str.replace(r"^[vV]", "", regex=True))
+        profile = a.drop_duplicates(["agent_id", "rv"]).set_index(["agent_id", "rv"])["sandbox_profile_id"]
+        keys = pd.MultiIndex.from_arrays([s["agent_id"].astype(str), s["release_version"].astype(str)])
+        s["sandbox_profile_id"] = profile.reindex(keys).to_numpy()
     s["is_terminal"] = s["terminal_type"].notna()
     s["has_sequence_gap"] = s["max_sequence_number"] != s["distinct_seq"]
     s["is_trace_complete"] = s["is_terminal"] & (s["n_llm_turns"] >= 1) & ~s["has_sequence_gap"]
