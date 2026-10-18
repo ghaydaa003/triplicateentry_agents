@@ -12,6 +12,7 @@ import pandas as pd
 from kestrel.common import INTERIM_DIR, RAW_DIR, save
 from kestrel.activity import load_activity
 from kestrel.sessions import build_sessions
+from kestrel.canonical import activity_to_canonical, build_canonical
 
 
 def read_reference():
@@ -50,7 +51,12 @@ def main():
     print(f"\nsessions: {len(sessions):,} | terminal: {int(sessions['is_terminal'].sum()):,}"
           f" | trace complete: {int(sessions['is_trace_complete'].sum()):,}")
 
-    # ---- next: Hesham's reference/policy loaders, Nehad's flows/log/SIEM, then canonical.build_canonical()
+    # ---- canonical table (TODO: add Hesham's agent_sk / policy / cost and Nehad's three sources)
+    canon_parts = [activity_to_canonical(acc, sessions)]
+    reject_parts = [rej]
+    canonical, rejects = build_canonical(canon_parts, reject_parts)
+    print(f"\ncanonical: {len(canonical):,} rows | rejects: {len(rejects):,} rows -> data/curated/")
+    print(canonical["activity_type"].value_counts().to_string())
     if args.load_postgres:
         print("\n(load into PostgreSQL: not wired in yet, waiting for load_postgres.py)")
 
