@@ -16,7 +16,7 @@ from kestrel.common import INTERIM_DIR, RAW_DIR, save
 from kestrel.activity import load_activity
 from kestrel.sessions import build_sessions
 from kestrel.canonical import activity_to_canonical, build_canonical
-from kestrel import reference, policy, pricing, network, sandbox_log, siem, correlate
+from kestrel import reference, policy, pricing, network, sandbox_log, siem, correlate, load_postgres
 
 
 def report(name, n_read, accepted_n, rejects):
@@ -120,8 +120,15 @@ def main():
     (INTERIM_DIR / "read_counts.json").write_text(json.dumps(read_counts, indent=2))
     (INTERIM_DIR / "siem_summary.json").write_text(json.dumps(siem_summary, indent=2))
 
+    # ================= 5. optional: load everything into PostgreSQL (Mariam Hesham's loader)
     if args.load_postgres:
-        print("\n(load into PostgreSQL: waiting for Mariam Hesham's load_postgres.py)")
+        tables = {"canonical_activity": canonical, "rejects": rejects, "sessions": sessions,
+                  "dim_agent": dim_agent, "tenants": tenants, "tools": tools, "model_pricing": prices,
+                  "policy_versions": policy_versions, "policy_tools": policy_tools,
+                  "policy_egress": policy_egress}
+        print("\nloading into PostgreSQL ...")
+        for name, n in load_postgres.load_all(tables=tables).items():
+            print(f"  {name:20s} {n:>10,} rows  (count checked in the database)")
     print(f"\ndone in {time.time() - t0:.0f} s")
 
 
