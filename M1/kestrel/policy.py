@@ -3,16 +3,12 @@ Owner: Mariam Hesham"""
 from __future__ import annotations
 
 import json
+from fnmatch import fnmatchcase 
 from pathlib import Path
 
 import pandas as pd
 
 from kestrel import common
-
-
-
-
-
 
 SOURCE_FILE = "sandbox_policies.json"
 SOURCE_FORMAT = "json"
@@ -139,3 +135,117 @@ def load_policies(path: str | Path):
     # 7. Conservation check: every object is either accepted or rejected
     assert len(policy_versions) + len(rejects) == len(data), "conservation check failed"
     return policy_versions, policy_tools, policy_egress, rejects
+def attach_policy_version(df: pd.DataFrame, policy_versions: pd.DataFrame,
+                          profile_col: str = "sandbox_profile_id",
+                          time_col: str = "event_time_utc") -> pd.Series:
+    """For each row of df, return the policy_version in force at that row's time.
+
+    Rule: valid_from_utc <= time < effective_to_utc (empty end = still valid).
+    effective_to_utc already contains the overlap rule (H-15), so at most one
+    version matches. No match (unknown profile, empty time, time before the first
+    version) -> NA; the caller then adds the flag no_effective_policy.
+    Returns an Int64 Series aligned with df.index."""
+    left = pd.DataFrame({
+        "_row": range(len(df)),
+        "_profile": df[profile_col].array,
+        "_t": df[time_col].array,
+    })
+    right = policy_versions[["sandbox_profile_id", "policy_version",
+                             "valid_from_utc", "effective_to_utc"]].rename(
+        columns={"sandbox_profile_id": "_profile"})
+
+    m = left.merge(right, on="_profile", how="inner")          # pair each row with its profile's versions
+    in_window = (m["_t"] >= m["valid_from_utc"]) & (
+        m["effective_to_utc"].isna() | (m["_t"] < m["effective_to_utc"]))
+    m = m[in_window].sort_values("policy_version").drop_duplicates("_row", keep="last")
+
+    out = pd.Series(pd.NA, index=range(len(df)), dtype="Int64")
+    out.loc[m["_row"].to_numpy()] = m["policy_version"].to_numpy()
+    out.index = df.index
+    return out.rename("policy_version_applied")
+
+
+def in_policy_overlap(df: pd.DataFrame, policy_versions: pd.DataFrame,
+                      profile_col: str = "sandbox_profile_id",
+                      time_col: str = "event_time_utc") -> pd.Series:
+    """True where a row's time falls inside a window where two versions of its
+    profile overlapped in the file (between the clipped end and the file's
+    original valid_to). Used for the quality flag policy_overlap (H-15)."""
+    mask = pd.Series(False, index=df.index)
+    clipped = policy_versions[policy_versions["quality_flags"].fillna("").str.contains("valid_to_clipped")]
+    for _, v in clipped.iterrows():
+        start = v["effective_to_utc"]          # where we cut the old version
+        end = v["valid_to_utc"]                # where the file said it ended
+        hit = (df[profile_col] == v["sandbox_profile_id"]) & (df[time_col] >= start)
+        if pd.notna(end):
+            hit &= df[time_col] < end
+        mask |= hit.fillna(False)
+    return mask
+def host_matches(host, pattern) -> bool:
+    """True if `host` is allowed by one allowlist `pattern`.
+
+    Both sides are lowercased and trimmed (hostnames are not case-sensitive).
+    Wildcards are matched with fnmatchcase, the same on every operating system.
+    Decision: '*.domain' matches subdomains only, NOT the bare 'domain'
+    (the policy lists exactly what is allowed). An empty host or pattern -> False."""
+    if host is None or pattern is None or pd.isna(host) or pd.isna(pattern):
+        return False
+    host = str(host).strip().lower()
+    pattern = str(pattern).strip().lower()
+    if host == "" or pattern == "":
+        return False
+    return fnmatchcase(host, pattern)
+def tool_violation(df: pd.DataFrame, policy_tools: pd.DataFrame,
+                   profile_col: str = "sandbox_profile_id",
+                   version_col: str = "policy_version_applied",
+                   tool_col: str = "tool_id") -> pd.Series:
+    """True if the row's tool_id is NOT in the allowed_tools of its effective policy version.
+
+    Policies list tool_ids without versions, so only the tool_id is compared.
+    tool_col must already be resolved with reference.resolve_tool (finding H-09),
+    otherwise old names like 'http_get' look like unknown tools.
+    Returns a nullable boolean Series: True = violation, False = allowed,
+    NA = cannot be judged (no effective policy version, or no tool_id)."""
+    allowed = set(zip(policy_tools["sandbox_profile_id"],
+                      policy_tools["policy_version"].astype(int),
+                      policy_tools["tool_id"]))
+    result = []
+    for profile, version, tool in zip(df[profile_col], df[version_col], df[tool_col]):
+        if pd.isna(version) or pd.isna(tool):
+            result.append(pd.NA)                       # no rulebook or no tool: unknown
+        else:
+            result.append((profile, int(version), tool) not in allowed)
+    return pd.Series(result, index=df.index, dtype="boolean", name="is_tool_violation")
+def egress_violation(df: pd.DataFrame, policy_versions: pd.DataFrame, policy_egress: pd.DataFrame,
+                     profile_col: str = "sandbox_profile_id",
+                     version_col: str = "policy_version_applied",
+                     host_col: str = "dst_host", port_col: str = "dst_port") -> pd.Series:
+    """True if a flow is outside the egress policy of its effective version:
+      1. the version has no network block (no egress allowed, H-16), or
+      2. dst_port is in that version's denied_ports, or
+      3. dst_host matches no allowlist pattern (host_matches; '*.d' = subdomains only).
+    An empty dst_host (direct-IP connection) matches no pattern -> violation
+    (allowlists contain only hostnames). The caller flags it direct_ip_connection.
+    NA = cannot be judged (no effective policy version, e.g. ag_019)."""
+    info = {}
+    for r in policy_versions.itertuples():
+        denied = {int(p) for p in r.denied_ports} if isinstance(r.denied_ports, list) else set()
+        info[(r.sandbox_profile_id, int(r.policy_version))] = (bool(r.has_network_block), denied)
+    patterns = policy_egress.groupby(["sandbox_profile_id", "policy_version"])["pattern"].apply(list).to_dict()
+
+    ports = pd.to_numeric(df[port_col], errors="coerce")
+    result = []
+    for profile, version, host, port in zip(df[profile_col], df[version_col], df[host_col], ports):
+        if pd.isna(version) or (profile, int(version)) not in info:
+            result.append(pd.NA)                          # no rulebook: unknown
+            continue
+        key = (profile, int(version))
+        has_network, denied = info[key]
+        if not has_network:
+            result.append(True)                           # rule 1
+        elif pd.notna(port) and int(port) in denied:
+            result.append(True)                           # rule 2
+        else:
+            allowed = any(host_matches(host, p) for p in patterns.get(key, []))
+            result.append(not allowed)                    # rule 3
+    return pd.Series(result, index=df.index, dtype="boolean", name="is_egress_violation")
