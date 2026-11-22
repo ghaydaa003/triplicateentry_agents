@@ -38,7 +38,27 @@ Types are PostgreSQL types. "Source" says where each column comes from.
 _to do (step 2)_
 
 ### 1.3 dim_tool
-_to do (step 1)_
+**Grain:** one row per tool version. **Key:** (`tool_id`, `tool_version`), composite natural key = primary key. **Rows:** 17.
+**Built by:** `reference.load_tools` (M1 cleaning) → `load_dims.build_dim_tool`.
+
+| Column | Type | Source | Notes |
+|---|---|---|---|
+| tool_id | TEXT, PK part 1 | tools.csv | `tl_*`, lower-cased |
+| tool_version | TEXT, PK part 2 | tools.csv | semver, leading `v` stripped (M1 H-06) |
+| tool_name | TEXT | tools.csv | the name agents and logs use; differs between versions of the same tool (H-09) |
+| tool_category | TEXT | tools.csv | enum; can change between versions (H-10) |
+| risk_tier | TEXT | tools.csv | enum `low`/`medium`/`high`/`critical` |
+| requires_approval | BOOLEAN | tools.csv | |
+| owner_team | TEXT | tools.csv | |
+| quality_flags | TEXT | derived | pipe-separated non-fatal issues |
+| source_file | TEXT | derived | always `tools.csv` |
+| source_format | TEXT | derived | always `csv` |
+| source_line | INTEGER | derived | line in tools.csv (header = line 1) |
+
+**Decisions**
+- Keyed on (`tool_id`, `tool_version`), not `tool_id` alone: the same tool exists in several versions, and versions differ in name (tl_web_fetch is `web_fetch`, `http_get`, `webfetch`) and even in category (tl_code_exec 0.9.0 is `shell`, 0.9.1 is `code_exec`). One row per tool would lose that, and a tool call could not be matched to the version it actually used.
+- tools.csv has 18 data lines but 17 distinct tool versions: line 6 is an exact copy of line 5 (tl_vector_search 2.0.1). The first copy is kept and the second goes to the rejects as `DUPLICATE_EVENT_ID` (M1 H-08). That reason is used because the enum is closed and it is the closest fit; nothing is lost, since every column is identical.
+- Rows are sorted by (`tool_id`, `tool_version`) so a rebuild is identical. The sort is textual, so it is not a "newer version" order.
 
 ### 1.4 dim_policy and its bridge tables
 _to do (steps 3 and 5)_
