@@ -75,6 +75,50 @@ CREATE TABLE IF NOT EXISTS dim_tool (
 );
 
 
+-- One row per calendar day. 120 rows, 2026-01-01 to 2026-04-30: whole months
+-- from the earliest event to the latest, measured from the data rather than
+-- assumed. The pack is described as 2026-01-31 to 2026-03-31, but a
+-- sandbox_audit line lands on 2026-01-30 23:59:28Z once the +2h clock offset
+-- is applied, and the stream replays 2026-04-01 - so a range starting on
+-- 31 January would break the foreign key on both ends.
+CREATE TABLE IF NOT EXISTS dim_date (
+    date_key      INTEGER PRIMARY KEY,          -- YYYYMMDD, e.g. 20260314
+    full_date     DATE    NOT NULL UNIQUE,
+    year          INTEGER NOT NULL,
+    month         INTEGER NOT NULL,
+    month_name    TEXT    NOT NULL,
+    day_of_month  INTEGER NOT NULL,
+    day_of_week   INTEGER NOT NULL,             -- ISO: 1 = Monday ... 7 = Sunday
+    day_name      TEXT    NOT NULL,
+    is_weekend    BOOLEAN NOT NULL,
+    iso_year      INTEGER NOT NULL,
+    iso_week      INTEGER NOT NULL,             -- SQL 3 groups week over week on this
+    iso_year_week TEXT    NOT NULL,             -- '2026-W11'
+    CONSTRAINT ck_date_key_matches CHECK (
+        date_key = EXTRACT(YEAR FROM full_date) * 10000
+                 + EXTRACT(MONTH FROM full_date) * 100
+                 + EXTRACT(DAY FROM full_date)),
+    CONSTRAINT ck_date_dow CHECK (day_of_week BETWEEN 1 AND 7),
+    CONSTRAINT ck_date_month CHECK (month BETWEEN 1 AND 12)
+);
+
+
+-- One row per hour of the day, in UTC. 24 rows.
+-- The band boundaries are a declared choice, not a fact about the data, so
+-- they belong in the dictionary: night 0-5, morning 6-11, afternoon 12-17,
+-- evening 18-23. load_dims.hour_band() is the one implementation - DF 2 must
+-- call it rather than re-deriving the bands, or the two disagree at the edges.
+CREATE TABLE IF NOT EXISTS dim_time (
+    time_key   INTEGER PRIMARY KEY,             -- 0-23, the UTC hour
+    hour       INTEGER NOT NULL,
+    hour_label TEXT    NOT NULL,                -- '09:00-09:59'
+    hour_band  TEXT    NOT NULL,
+    CONSTRAINT ck_time_key CHECK (time_key BETWEEN 0 AND 23),
+    CONSTRAINT ck_time_band CHECK (hour_band IN (
+        'night', 'morning', 'afternoon', 'evening'))
+);
+
+
 -- PATTERN 1: a versioned dimension.
 -- Natural key (agent_id, release_version), because an agent is not one thing
 -- over time - it is a series of released versions.
@@ -164,12 +208,6 @@ CREATE TABLE IF NOT EXISTS policy_egress_allow (
     PRIMARY KEY (sandbox_profile_id, policy_version, host_pattern)
 );
 
--- TODO Hesham: dim_date     grain one day,          key date_key
---              NOTE: build the range through 2026-04-01, not 2026-03-31. The
---              stream replays the first half hour of April 1 and those rows
---              need a date_key to join to.
---              Include an ISO week column - SQL 3 (week-over-week) needs it.
--- TODO Hesham: dim_time     grain one hour band,    key time_key
 
 
 -- =========================================================================
@@ -196,6 +234,8 @@ CREATE TABLE IF NOT EXISTS fact_session (
     task_category            TEXT,
     expected_tool_categories TEXT,                 -- pipe-separated, as exported
     start_time_utc           TIMESTAMPTZ NOT NULL,
+    date_key                 INTEGER     REFERENCES dim_date (date_key),
+    time_key                 INTEGER     REFERENCES dim_time (time_key),
     end_time_utc             TIMESTAMPTZ,
     duration_s               DOUBLE PRECISION,     -- DERIVED: terminal - start
     terminal_event_type      TEXT,                 -- session.end | session.error | NULL
@@ -234,6 +274,8 @@ CREATE TABLE IF NOT EXISTS fact_prompt_turn (
     sandbox_profile_id      TEXT,
     policy_version_applied  INTEGER,                   -- null on 21,602 rows: no effective policy
     event_time_utc          TIMESTAMPTZ NOT NULL,
+    date_key                INTEGER     REFERENCES dim_date (date_key),
+    time_key                INTEGER     REFERENCES dim_time (time_key),
     ingest_time_utc         TIMESTAMPTZ,
     lateness_s              DOUBLE PRECISION,
     turn_index              INTEGER,                   -- [raw] 0-based within the session
@@ -285,6 +327,8 @@ CREATE TABLE IF NOT EXISTS fact_tool_call (
     sandbox_profile_id      TEXT,
     policy_version_applied  INTEGER,
     event_time_utc          TIMESTAMPTZ NOT NULL,      -- the call's START
+    date_key                INTEGER     REFERENCES dim_date (date_key),
+    time_key                INTEGER     REFERENCES dim_time (time_key),
     finished_at_utc         TIMESTAMPTZ,               -- [raw] the call's END
     ingest_time_utc         TIMESTAMPTZ,
     lateness_s              DOUBLE PRECISION,
@@ -461,3 +505,54 @@ CREATE TABLE IF NOT EXISTS stream_curated_event (
 --               FOREIGN KEY (date_key) REFERENCES dim_date (date_key);
 --       END IF;
 --   END $$;
+
+-- =========================================================================
+-- SCHEMA UPDATES
+--
+-- CREATE TABLE IF NOT EXISTS does NOT add a column to a table that already
+-- exists. So when a column is added above, a database created from an earlier
+-- version of this file silently stays behind, and the loader fails with
+-- "column ... does not exist" even though ddl.sql looks right.
+--
+-- Everything here is ADD COLUMN IF NOT EXISTS, so it is safe on a fresh
+-- database (no-op) and on an old one (brings it up to date). Add a line here
+-- whenever you add a column above, and nobody has to drop their database.
+-- =========================================================================
+
+ALTER TABLE fact_session     ADD COLUMN IF NOT EXISTS sandbox_profile_id TEXT;
+ALTER TABLE fact_session     ADD COLUMN IF NOT EXISTS date_key INTEGER;
+ALTER TABLE fact_session     ADD COLUMN IF NOT EXISTS time_key INTEGER;
+ALTER TABLE fact_prompt_turn ADD COLUMN IF NOT EXISTS date_key INTEGER;
+ALTER TABLE fact_prompt_turn ADD COLUMN IF NOT EXISTS time_key INTEGER;
+ALTER TABLE fact_tool_call   ADD COLUMN IF NOT EXISTS date_key INTEGER;
+ALTER TABLE fact_tool_call   ADD COLUMN IF NOT EXISTS time_key INTEGER;
+
+DO $$
+DECLARE
+    spec record;
+BEGIN
+    FOR spec IN
+        SELECT * FROM (VALUES
+            ('fact_session',     'fk_session_date', 'date_key', 'dim_date', 'date_key'),
+            ('fact_session',     'fk_session_time', 'time_key', 'dim_time', 'time_key'),
+            ('fact_prompt_turn', 'fk_turn_date',    'date_key', 'dim_date', 'date_key'),
+            ('fact_prompt_turn', 'fk_turn_time',    'time_key', 'dim_time', 'time_key'),
+            ('fact_tool_call',   'fk_call_date',    'date_key', 'dim_date', 'date_key'),
+            ('fact_tool_call',   'fk_call_time',    'time_key', 'dim_time', 'time_key')
+        ) AS t(tbl, conname, col, ref_tbl, ref_col)
+    LOOP
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = spec.conname) THEN
+            EXECUTE format('ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES %I (%I)',
+                           spec.tbl, spec.conname, spec.col, spec.ref_tbl, spec.ref_col);
+        END IF;
+    END LOOP;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_session_policy') THEN
+        ALTER TABLE fact_session ADD CONSTRAINT fk_session_policy
+            FOREIGN KEY (sandbox_profile_id, policy_version_applied)
+            REFERENCES dim_policy (sandbox_profile_id, policy_version);
+    END IF;
+END $$;

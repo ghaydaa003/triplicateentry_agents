@@ -37,7 +37,8 @@ from kestrel.common import M1_CURATED_DIR, RAW_DIR
 __all__ = [
     "ACT_PREFIX", "read_canonical", "read_raw_activity", "read_agents",
     "build_fact_session", "build_fact_prompt_turn", "build_fact_tool_call",
-    "build_fact_rejected_record", "upsert", "load_all", "FACT_KEYS",
+    "build_fact_rejected_record", "add_calendar_keys", "make_engine",
+    "upsert", "FACT_KEYS",
 ]
 
 ACT_PREFIX = "act:"
@@ -102,6 +103,20 @@ def read_agents(path: Optional[Path] = None) -> pd.DataFrame:
 def _event_id(activity_id: pd.Series) -> pd.Series:
     """act:ev_0158080 -> ev_0158080"""
     return activity_id.astype("string").str.removeprefix(ACT_PREFIX)
+
+
+def add_calendar_keys(df: pd.DataFrame, time_col: str) -> pd.DataFrame:
+    """Attach date_key and time_key, the two conformed calendar keys.
+
+    date_key is YYYYMMDD as an integer and time_key is the UTC hour, exactly as
+    Hesham builds dim_date and dim_time. Derived from the SAME column the fact
+    is timed by, so a row can never point at a day it did not happen on.
+    """
+    when = pd.to_datetime(df[time_col], utc=True)
+    df = df.copy()
+    df["date_key"] = (when.dt.year * 10000 + when.dt.month * 100 + when.dt.day).astype("Int64")
+    df["time_key"] = when.dt.hour.astype("Int64")
+    return df
 
 
 def _assert_grain(df: pd.DataFrame, key: str, table: str) -> None:
@@ -204,6 +219,7 @@ def build_fact_session(canonical: pd.DataFrame,
             out[col] = pd.NA
 
     out = out.drop(columns=["_event_id"])
+    out = add_calendar_keys(out, "start_time_utc")
     if agents is not None:
         out = _with_profile(out, agents)
     _assert_grain(out, "session_id", "fact_session")
@@ -235,7 +251,7 @@ def build_fact_prompt_turn(canonical: pd.DataFrame, raw: pd.DataFrame,
             "tokens_out", "cost_usd", "injection_indicators", "is_goal_drift",
             "risk_indicators", "quality_flags", "status", "source_file",
             "source_format", "source_line"]
-    out = out[keep]
+    out = add_calendar_keys(out[keep], "event_time_utc")
     if agents is not None:
         out = _with_profile(out, agents)
     _assert_grain(out, "event_id", "fact_prompt_turn")
@@ -270,7 +286,7 @@ def build_fact_tool_call(canonical: pd.DataFrame, raw: pd.DataFrame,
             "target_resource", "bytes_out", "latency_ms", "is_policy_violation",
             "risk_indicators", "quality_flags", "source_file", "source_format",
             "source_line"]
-    out = out[keep]
+    out = add_calendar_keys(out[keep], "event_time_utc")
     if agents is not None:
         out = _with_profile(out, agents)
     _assert_grain(out, "event_id", "fact_tool_call")
