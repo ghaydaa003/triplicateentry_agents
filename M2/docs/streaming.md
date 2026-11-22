@@ -42,3 +42,95 @@ it is used by none of the eleven required metrics and none of the ten Appendix C
 is computed from `expected_tool_categories` and the tool calls). The warehouse still keeps it from the
 batch file. Broken records are also cut before any `stated_goal` key.
 Enforced by `tests/test_stream_contains_no_free_text.py`.
+
+## 4. Consumer (`kestrel/stream/consumer.py`)
+
+Five jobs per message, in this order: **validate, normalise, deduplicate, route, commit.**
+
+| Job | What it does |
+|---|---|
+| Validate | The shared Pydantic contract `contracts.models.validate_record` (the same door as the batch reader), plus the batch field rules from `activity.py`: required fields per event type, non-negative counts, allowed status per event type, known `(agent_id, release_version)` and `tenant_id` from the same reference files. Broken JSON → `UNPARSEABLE_RECORD`. |
+| Normalise | `event_time` with `activity.parse_event_time_one` (the batch parser's twin: ISO, epoch-ms, `dd/mm/yyyy` as UTC); `ingest_time` / `finished_at` ISO only. Same safe repairs as batch: `succeeded`→`success`, leading `v` removed from versions, tool names → `tool_id`. Same quality flags (`ts_epoch_ms`, `ts_dmy_format`, `status_normalised`, `version_normalised`, `tool_id_resolved`, `late_event` when lateness > 10 s, `missing_output_tokens`). |
+| Deduplicate | On `event_id`. The first copy seen is kept: one session = one partition, and a partition keeps file order, which is `ingest_time` order, so the first copy seen is the earliest `ingest_time` (the batch rule). Later copies → `DUPLICATE_EVENT_ID`. The database enforces it as well: `event_id` is the primary key of `stream_curated_event`. |
+| Route | Accepted → topic `kestrel.agent.events.curated` and table `stream_curated_event`. Rejected → topic `kestrel.agent.events.rejected` and `fact_rejected_record` (`ingest_channel = 'stream'`, `source_file = 'stream_events.json'`, `line_number` = the `source_line` header). |
+| Commit | The Kafka offset is committed only after the database write and the topic write have succeeded. |
+
+**Exactly one reason.** Every check that applies is collected, then `common.pick_reason` keeps the
+first in the official order, exactly as `activity.load_activity` does for the parquet.
+
+**Why commit after the write.** If we committed first and then crashed before writing, the record
+would be lost for ever (at-most-once). Committing after the write means a crash replays the
+record instead (at-least-once), and that is exactly why deduplication is mandatory. A replayed
+message is harmless: all writes are upserts on the natural key (`event_id` for curated rows,
+`(source_file, line_number)` for rejects), and on restart the consumer reloads what it already
+wrote from PostgreSQL, so a replayed line is recognised and skipped.
+
+**Events that arrive before their session.start.** The feed is ordered by `ingest_time`, so 38
+events arrive a moment before their own `session.start`. Rejecting them at once as `ORPHAN_EVENT`
+would be wrong, because their start does exist. They are held back ("parked") until their start
+is accepted, then judged; anything still parked at EOS becomes `ORPHAN_EVENT`. This is the batch
+definition (a non-start event whose session has no accepted `session.start`). Offsets are never
+committed past a parked message, so a crash cannot lose it.
+
+**EOS.** The EOS record sits on one partition only, while the other partitions may still hold
+unread messages. When EOS arrives the consumer records each partition's end offset and stops only
+after every partition has been read to its end.
+
+**Checked against batch.** `tests/test_consumer_matches_batch.py` runs the same records through the
+consumer's decision logic and through the batch `load_activity`: identical outcome for all 9,506
+records the batch can read, and identical quality flags on every accepted record. The 68 broken
+JSON strings are the only records batch cannot read; the stream rejects them as `UNPARSEABLE_RECORD`.
+
+### Result of one full run
+
+| Outcome | Records |
+|---|---:|
+| accepted | 8,929 |
+| ORPHAN_EVENT | 97 |
+| INVALID_NUMERIC_RANGE | 68 |
+| UNKNOWN_TENANT_ID | 68 |
+| INVALID_EVENT_TYPE | 68 |
+| UNKNOWN_AGENT_ID | 68 |
+| UNPARSEABLE_RECORD | 68 |
+| DUPLICATE_EVENT_ID | 66 |
+| MISSING_REQUIRED_FIELD | 66 |
+| SCHEMA_VIOLATION | 43 |
+| MALFORMED_TIMESTAMP | 33 |
+| **total** | **9,574** (read = accepted + rejected) |
+
+## 5. How to run
+
+```bash
+docker compose up -d
+docker compose exec -T postgres psql -U kestrel -d kestrel < kestrel/warehouse/ddl.sql   # once
+python -m kestrel.stream.producer
+python -m kestrel.stream.consumer --fresh
+```
+`--fresh` deletes earlier stream rows from the database first. Without it, a re-run with a new group
+re-reads everything and skips it all as already written (the tables do not change).
+
+## 6. The late-start test
+
+**Test:** the producer was run to completion first (all 9,574 records and EOS on the raw topic),
+and only then was the consumer started. Three runs, 20 s idle timeout each:
+
+| Run | Consumer group | `auto_offset_reset` | Committed offset before the run? | Records read | Result |
+|---|---|---|---|---:|---|
+| 1 | `late-earliest` (new) | `earliest` | no | 9,574 | 8,929 accepted, 645 rejected, EOS seen |
+| 2 | `late-latest` (new) | `latest` | no | 0 | waited 20 s, nothing to read, EOS not seen |
+| 3 | `late-earliest` (same as run 1) | `earliest` | yes, at the end of every partition | 0 | waited 20 s, nothing to read |
+
+**What `auto_offset_reset` did.** It only decides where a consumer group starts when that group has
+no committed offset yet. In run 1 the group was new, so `earliest` started at the oldest message
+still in the topic and the late consumer read the whole feed: nothing was lost by starting late,
+because Kafka keeps the messages. In run 2 the group was also new, but `latest` started at the end
+of the topic; everything had already been published before it, so it read nothing and just waited.
+Run 3 used the same group as run 1 with `earliest` again and still read nothing: the group now had
+a committed offset (at the end of each partition, committed after the writes in run 1), and **a
+committed offset always wins, so the setting was ignored entirely**. To re-read from the start you
+need a new group id (or delete the group's offsets); `--fresh` only empties our tables.
+
+**What we use.** The team consumer uses `earliest`: a consumer that starts late, or restarts after a
+crash with no committed offset, must still see every record. After that, the committed offsets
+decide, and committing only after the write is what makes a restart continue exactly where the last
+successful write ended.

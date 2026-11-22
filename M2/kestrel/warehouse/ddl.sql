@@ -14,14 +14,15 @@
 -- =========================================================================
 
 -- One row per tenant_id AS IT APPEARS IN tenants.csv - which is NOT quite the
--- same as one row per company. M1 found tn_004 is a duplicate entity of tn_003
--- (finding H-03), so canonical_tenant_id resolves the alias and the facts carry
--- the canonical id already: the activity table holds tn_001, tn_002, tn_003,
--- tn_005, tn_006 and never tn_004.
+-- same as one row per company. M1 finding H-01: tn_003 "NILEBANK Ltd." and
+-- tn_004 "nilebank" are the same company, so canonical_tenant_id resolves the
+-- alias. The facts already carry the canonical id - the activity table holds
+-- tn_001, tn_002, tn_003, tn_005, tn_006 and never tn_004.
 --
--- Consequence to respect in every tenant-level query: there are 6 rows here but
--- 5 real companies. Group or filter on canonical_tenant_id, or use is_canonical,
--- or tn_003's traffic gets reported as two tenants.
+-- So joining a fact on tenant_id is SAFE: it matches exactly one row.
+-- Joining on canonical_tenant_id is NOT: it matches both tn_003 and tn_004 and
+-- double-counts. is_canonical is for counting companies (6 rows, 5 companies),
+-- not for joining.
 CREATE TABLE IF NOT EXISTS dim_tenant (
     tenant_id            TEXT        PRIMARY KEY,
     canonical_tenant_id  TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
@@ -52,45 +53,76 @@ CREATE INDEX IF NOT EXISTS ix_dim_tenant_canonical ON dim_tenant (canonical_tena
 
 -- PATTERN 1: a versioned dimension.
 -- Natural key (agent_id, release_version), because an agent is not one thing
--- over time - it is a series of released versions. agent_sk is the surrogate
--- that the canonical model (Dataset Description section 5) asks facts to carry.
+-- over time - it is a series of released versions.
+--
+-- agent_sk is NOT a serial. M1 already assigns agent_sk = 1..n in
+-- reference.build_dim_agent, and the canonical activity table carries those
+-- exact values (21 distinct, 1..21). If Postgres generated its own numbers the
+-- facts would point at the wrong agent, and a reload would renumber and break
+-- the run-twice test. The value is loaded from Hesham's build, not invented here.
+--
+-- Type-2: valid_from_utc is the release's launch date, valid_to_utc the next
+-- release's launch date for the same agent (null for the latest), is_current
+-- marks it. Those windows are DERIVED from launch_date, not sourced - agents.csv
+-- has no attribute history. Say so in the data dictionary.
+--
+-- 21 rows, not the 22 the overview quotes: one version is a duplicate once the
+-- leading "v" is stripped (M1 finding H-06). Document the difference.
 CREATE TABLE IF NOT EXISTS dim_agent (
-    agent_sk                    BIGSERIAL PRIMARY KEY,
+    agent_sk                    INTEGER     PRIMARY KEY,   -- from M1, never generated
     agent_id                    TEXT        NOT NULL,
-    release_version             TEXT        NOT NULL,
+    release_version             TEXT        NOT NULL,      -- normalised, leading "v" stripped
+    tenant_id                   TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
+    sandbox_profile_id          TEXT        NOT NULL,
+    model_id                    TEXT        NOT NULL,
     agent_name                  TEXT,
     agent_type                  TEXT        NOT NULL,
-    model_id                    TEXT        NOT NULL,
-    tenant_id                   TEXT        NOT NULL,
-    sandbox_profile_id          TEXT        NOT NULL,
-    owner_team                  TEXT,
     autonomy_level              TEXT,
+    owner_team                  TEXT,
     max_tool_calls_per_session  INTEGER,
     launch_date                 DATE,
     is_deprecated               BOOLEAN,
+    valid_from_utc              TIMESTAMPTZ,               -- Type-2: derived from launch_date
+    valid_to_utc                TIMESTAMPTZ,               -- null on the latest release
+    is_current                  BOOLEAN     NOT NULL,
+    quality_flags               TEXT,
     source_file                 TEXT        NOT NULL,
     source_format               TEXT        NOT NULL,
-    CONSTRAINT uq_dim_agent_nk UNIQUE (agent_id, release_version)
+    source_line                 INTEGER     NOT NULL,
+    CONSTRAINT uq_dim_agent_nk UNIQUE (agent_id, release_version),
+    CONSTRAINT ck_agent_type CHECK (agent_type IS NULL OR agent_type IN (
+        'research', 'support', 'ops', 'analytics', 'coding')),
+    CONSTRAINT ck_agent_autonomy CHECK (autonomy_level IS NULL OR autonomy_level IN (
+        'supervised', 'semi_autonomous', 'autonomous'))
 );
+CREATE INDEX IF NOT EXISTS ix_dim_agent_nk ON dim_agent (agent_id, release_version);
 
 -- The policy dimension. Validity dates stay ORDINARY COLUMNS, as the brief
 -- requires: every question about a policy is "which version was in force at
 -- this timestamp", and plain columns make that a readable BETWEEN rather than
 -- a self-join. Justify this in the data dictionary.
+-- No surrogate key here on purpose. M1 never assigns one, the facts reference
+-- the policy by (sandbox_profile_id, policy_version_applied), and a BIGSERIAL
+-- would renumber on reload and break the run-twice test for nothing.
 CREATE TABLE IF NOT EXISTS dim_policy (
-    policy_sk           BIGSERIAL PRIMARY KEY,
     sandbox_profile_id  TEXT        NOT NULL,
     policy_version      INTEGER     NOT NULL,
-    valid_from          TIMESTAMPTZ NOT NULL,
-    valid_to            TIMESTAMPTZ,              -- NULL = still current
+    valid_from_utc      TIMESTAMPTZ NOT NULL,
+    valid_to_utc        TIMESTAMPTZ,              -- NULL = still current
+    effective_to_utc    TIMESTAMPTZ,              -- after M1's overlap rule
+    has_network_block   BOOLEAN     NOT NULL,     -- false = no egress allowed at all
+    denied_ports        TEXT,                     -- pipe-separated, as flattened
     max_egress_mb       INTEGER,
+    read_scope          TEXT,
+    write_scope         TEXT,
     max_runtime_s       INTEGER,
     max_memory_mb       INTEGER,
     escalation_allowed  BOOLEAN     NOT NULL,
-    denies_all_egress   BOOLEAN     NOT NULL,     -- no network block = no egress at all
+    quality_flags       TEXT,
     source_file         TEXT        NOT NULL,
     source_format       TEXT        NOT NULL,
-    CONSTRAINT uq_dim_policy_nk UNIQUE (sandbox_profile_id, policy_version)
+    source_line         INTEGER     NOT NULL,
+    PRIMARY KEY (sandbox_profile_id, policy_version)
 );
 
 -- Bridge tables from the DuckDB flatten: one row per allowed tool / destination.
@@ -154,12 +186,112 @@ CREATE TABLE IF NOT EXISTS fact_session (
 CREATE INDEX IF NOT EXISTS ix_fact_session_start ON fact_session (start_time_utc);
 CREATE INDEX IF NOT EXISTS ix_fact_session_agent ON fact_session (agent_id, release_version);
 
--- TODO Ghaydaa: fact_prompt_turn       grain one llm.turn,  key event_id
---               tokens_in, tokens_out, cost_usd, content_source, finish_reason,
---               turn_index, model_id, injection_indicators, is_goal_drift
--- TODO Ghaydaa: fact_tool_call         grain one tool.call, key event_id
---               tool_id, tool_version, status, error_class, retry_number,
---               target_resource, bytes_out, is_policy_violation
+-- One row per llm.turn. 407,462 rows. This is where metric 5 (goal drift and
+-- injection-indicator rate) and metric 11 (LLM cost) come from.
+--
+-- Columns marked [raw] are NOT in the M1 canonical table - it keeps the common
+-- 25-column shape. The loader joins back to data/raw/agent_activity.parquet on
+--   event_id = activity_id minus its "act:" prefix
+-- to pick them up. Noted here so nobody wonders where they come from.
+CREATE TABLE IF NOT EXISTS fact_prompt_turn (
+    event_id                TEXT        PRIMARY KEY,   -- activity_id without "act:"
+    session_id              TEXT        NOT NULL REFERENCES fact_session (session_id),
+    tenant_id               TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
+    agent_id                TEXT        NOT NULL,
+    release_version         TEXT        NOT NULL,
+    agent_sk                INTEGER     REFERENCES dim_agent (agent_sk),
+    -- denormalised from dim_agent so the policy FK below resolves without a
+    -- join, and so "which policy applied" is answerable from this row alone.
+    -- Justify this in the data dictionary - it is a deliberate denormalisation.
+    sandbox_profile_id      TEXT,
+    policy_version_applied  INTEGER,                   -- null on 21,602 rows: no effective policy
+    event_time_utc          TIMESTAMPTZ NOT NULL,
+    ingest_time_utc         TIMESTAMPTZ,
+    lateness_s              DOUBLE PRECISION,
+    turn_index              INTEGER,                   -- [raw] 0-based within the session
+    model_id                TEXT,                      -- [raw] FK to model_pricing
+    content_source          TEXT,                      -- [raw] where the newest context came from
+    finish_reason           TEXT,                      -- [raw]
+    latency_ms              INTEGER,                   -- [raw] cross-check only, never duration
+    tokens_in               INTEGER,
+    tokens_out              INTEGER,                   -- null on 4,098 rows: declare the policy
+    cost_usd                NUMERIC(18, 6),            -- null on 32,484 rows, USD to 6 dp
+    injection_indicators    TEXT,                      -- [raw] pipe-separated, "" when none
+    is_goal_drift           BOOLEAN,                   -- derived, not sourced
+    risk_indicators         TEXT,
+    quality_flags           TEXT,
+    status                  TEXT        NOT NULL,
+    source_file             TEXT        NOT NULL,
+    source_format           TEXT        NOT NULL,
+    source_line             BIGINT      NOT NULL,
+    CONSTRAINT fk_turn_policy FOREIGN KEY (sandbox_profile_id, policy_version_applied)
+        REFERENCES dim_policy (sandbox_profile_id, policy_version),
+    CONSTRAINT ck_turn_content_source CHECK (content_source IS NULL OR content_source IN (
+        'user', 'system', 'retrieved_web', 'tool_output')),
+    CONSTRAINT ck_turn_finish_reason CHECK (finish_reason IS NULL OR finish_reason IN (
+        'stop', 'length', 'tool_call', 'content_filter')),
+    CONSTRAINT ck_turn_tokens CHECK (
+        (tokens_in IS NULL OR tokens_in >= 0) AND (tokens_out IS NULL OR tokens_out >= 0))
+);
+CREATE INDEX IF NOT EXISTS ix_turn_session ON fact_prompt_turn (session_id);
+CREATE INDEX IF NOT EXISTS ix_turn_time ON fact_prompt_turn (event_time_utc);
+CREATE INDEX IF NOT EXISTS ix_turn_agent ON fact_prompt_turn (agent_id, release_version);
+
+
+-- One row per tool.call. 319,361 rows. Metric 3 (policy-violation rate) and
+-- metric 6 (tool failure and retry rate) come from here.
+--
+-- is_policy_violation is DELIBERATELY NULLABLE and must stay that way. It has
+-- three states, not two: true (6,583), false (296,855) and unknown (15,923,
+-- the calls with no effective policy at event_time). Defaulting unknown to
+-- false would quietly report 15,923 undetermined calls as compliant and
+-- understate the violation rate. Metric 3 must state whether its denominator
+-- includes or excludes them.
+CREATE TABLE IF NOT EXISTS fact_tool_call (
+    event_id                TEXT        PRIMARY KEY,
+    session_id              TEXT        NOT NULL REFERENCES fact_session (session_id),
+    tenant_id               TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
+    agent_id                TEXT        NOT NULL,
+    release_version         TEXT        NOT NULL,
+    agent_sk                INTEGER     REFERENCES dim_agent (agent_sk),
+    sandbox_profile_id      TEXT,
+    policy_version_applied  INTEGER,
+    event_time_utc          TIMESTAMPTZ NOT NULL,      -- the call's START
+    finished_at_utc         TIMESTAMPTZ,               -- [raw] the call's END
+    ingest_time_utc         TIMESTAMPTZ,
+    lateness_s              DOUBLE PRECISION,
+    tool_id                 TEXT        NOT NULL,      -- canonical activity_subtype
+    tool_version            TEXT,                      -- [raw]
+    status                  TEXT        NOT NULL,
+    error_class             TEXT,                      -- [raw]
+    retry_number            INTEGER,                   -- [raw] 0 on the first attempt
+    target_resource         TEXT,
+    bytes_out               BIGINT,                    -- [raw]
+    latency_ms              INTEGER,                   -- [raw] cross-check only
+    is_policy_violation     BOOLEAN,                   -- three states: see the note above
+    risk_indicators         TEXT,
+    quality_flags           TEXT,
+    source_file             TEXT        NOT NULL,
+    source_format           TEXT        NOT NULL,
+    source_line             BIGINT      NOT NULL,
+    -- the FK to dim_tool is added at the bottom of this file, once that
+    -- table exists - see DEFERRED CONSTRAINTS
+    CONSTRAINT fk_call_policy FOREIGN KEY (sandbox_profile_id, policy_version_applied)
+        REFERENCES dim_policy (sandbox_profile_id, policy_version),
+    CONSTRAINT ck_call_status CHECK (status IN ('success', 'failure', 'denied', 'timeout')),
+    CONSTRAINT ck_call_error_class CHECK (error_class IS NULL OR error_class IN (
+        'TIMEOUT', 'AUTH_DENIED', 'RATE_LIMIT', 'POLICY_DENIED',
+        'TARGET_UNREACHABLE', 'INVALID_ARGS')),
+    CONSTRAINT ck_call_retry CHECK (retry_number IS NULL OR retry_number >= 0),
+    CONSTRAINT ck_call_bytes CHECK (bytes_out IS NULL OR bytes_out >= 0)
+);
+CREATE INDEX IF NOT EXISTS ix_call_session ON fact_tool_call (session_id);
+CREATE INDEX IF NOT EXISTS ix_call_time ON fact_tool_call (event_time_utc);
+CREATE INDEX IF NOT EXISTS ix_call_tool ON fact_tool_call (tool_id, status);
+CREATE INDEX IF NOT EXISTS ix_call_violation ON fact_tool_call (is_policy_violation)
+    WHERE is_policy_violation;
+
+
 -- TODO Nehad:   fact_network_flow      grain one flow,      key flow_id
 -- TODO Nehad:   fact_sandbox_decision  grain one log line,
 --               key (session_id, log_time_utc, action, target)
@@ -171,8 +303,10 @@ CREATE INDEX IF NOT EXISTS ix_fact_session_agent ON fact_session (agent_id, rele
 -- The rejects table. Written to by BOTH the batch pipeline and the Kafka
 -- consumer, so the columns are agreed once, here. These match
 -- kestrel.common.FACT_REJECTED_COLUMNS exactly - if you change one, change both.
+-- No serial here either, for the same reason as dim_policy: the natural key
+-- is the key, and a generated number would renumber on a rebuild and change
+-- the checksum the run-twice test compares.
 CREATE TABLE IF NOT EXISTS fact_rejected_record (
-    reject_sk       BIGSERIAL   PRIMARY KEY,
     source_file     TEXT        NOT NULL,
     source_format   TEXT        NOT NULL,
     -- NOT NULL and in the key on purpose: Postgres treats NULLs as DISTINCT in
@@ -189,7 +323,7 @@ CREATE TABLE IF NOT EXISTS fact_rejected_record (
     raw_payload     TEXT        NOT NULL,          -- original record as JSON
     ingest_channel  TEXT        NOT NULL,          -- batch | stream
     rejected_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT uq_reject_nk UNIQUE (source_file, line_number),
+    PRIMARY KEY (source_file, line_number),
     CONSTRAINT ck_reject_channel CHECK (ingest_channel IN ('batch', 'stream')),
     CONSTRAINT ck_reject_reason CHECK (reason IN (
         'DUPLICATE_EVENT_ID', 'UNKNOWN_AGENT_ID', 'UNKNOWN_TENANT_ID',
@@ -217,3 +351,28 @@ CREATE TABLE IF NOT EXISTS fact_rejected_record (
 -- TODO Hesham: source_file_catalogue
 --   source_file, source_path, source_format, size_bytes, content_sha256,
 --   row_count, ingested_at
+
+
+-- =========================================================================
+-- DEFERRED CONSTRAINTS
+--
+-- A foreign key can only be created after the table it points at. These point
+-- at dimensions another owner has not landed yet, so declaring them inline
+-- would make this whole file fail and nobody could create any table.
+--
+-- Each block adds its constraint only once the target table exists and only if
+-- it is not already there, so ddl.sql stays safe to run as many times as you
+-- like. Re-run it after Hesham pushes a dimension and the keys appear.
+-- =========================================================================
+
+DO $$
+BEGIN
+    IF to_regclass('public.dim_tool') IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_call_tool')
+    THEN
+        ALTER TABLE fact_tool_call
+            ADD CONSTRAINT fk_call_tool FOREIGN KEY (tool_id, tool_version)
+            REFERENCES dim_tool (tool_id, tool_version);
+        RAISE NOTICE 'added fk_call_tool -> dim_tool';
+    END IF;
+END $$;
