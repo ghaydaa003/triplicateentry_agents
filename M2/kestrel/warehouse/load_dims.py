@@ -90,3 +90,42 @@ def build_dim_agent(agents: pd.DataFrame) -> pd.DataFrame:
     assert (dim.groupby("agent_id")["is_current"].sum() == 1).all(), \
         "dim_agent: an agent must have exactly one current version"
     return dim
+
+
+
+# ---------- dim_date ----------
+DIM_DATE_COLUMNS = [
+    "date_key", "full_date", "year", "month", "month_name", "day_of_month",
+    "day_of_week", "day_name", "is_weekend", "iso_year", "iso_week", "iso_year_week",
+]
+
+
+def build_dim_date(earliest, latest) -> pd.DataFrame:
+    """One row per calendar day (UTC), from the first day of the month of `earliest`
+    to the last day of the month of `latest`. No calendar file exists, so the
+    calendar is generated; whole months cover stragglers such as late-converted
+    log lines. date_key = YYYYMMDD as an integer."""
+    first = pd.Timestamp(earliest).date().replace(day=1)
+    last = (pd.Timestamp(latest) + pd.offsets.MonthEnd(0)).date()
+    days = pd.date_range(first, last, freq="D")
+    iso = days.isocalendar()
+
+    dim = pd.DataFrame({
+        "date_key": (days.year * 10000 + days.month * 100 + days.day).astype("int64"),
+        "full_date": days.date,
+        "year": days.year.astype("int64"),
+        "month": days.month.astype("int64"),
+        "month_name": days.month_name(),
+        "day_of_month": days.day.astype("int64"),
+        "day_of_week": iso["day"].to_numpy().astype("int64"),
+        "day_name": days.day_name(),
+        "is_weekend": iso["day"].to_numpy() >= 6,
+        "iso_year": iso["year"].to_numpy().astype("int64"),
+        "iso_week": iso["week"].to_numpy().astype("int64"),
+    })
+    dim["iso_year_week"] = dim["iso_year"].astype(str) + "-W" + dim["iso_week"].astype(str).str.zfill(2)
+    dim = dim[DIM_DATE_COLUMNS]
+
+    assert dim["date_key"].is_unique, "dim_date: duplicate date_key"
+    assert (pd.Series(days).diff().dropna() == pd.Timedelta(days=1)).all(), "dim_date: a day is missing"
+    return dim
