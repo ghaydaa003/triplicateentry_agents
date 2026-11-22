@@ -9,7 +9,7 @@ import pandas as pd
 DIM_TENANT_COLUMNS = [
     "tenant_id", "canonical_tenant_id", "tenant_name", "industry", "plan_tier",
     "region", "onboarded_at_utc", "is_active", "security_contact",
-    "quality_flags", "source_file", "source_line",
+    "quality_flags", "source_file", "source_format", "source_line",
 ]
 
 
@@ -18,6 +18,7 @@ def build_dim_tenant(tenants: pd.DataFrame) -> pd.DataFrame:
     One row per tenant_id. Inactive tenants and the tn_004 alias are kept on purpose."""
     dim = tenants.rename(columns={"_line": "source_line"}).copy()
     dim["source_file"] = "tenants.csv"
+    dim["source_format"] = "csv"
     dim = dim[DIM_TENANT_COLUMNS].sort_values("tenant_id").reset_index(drop=True)
 
     assert dim["tenant_id"].notna().all(), "dim_tenant: empty tenant_id"
