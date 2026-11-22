@@ -188,6 +188,11 @@ PUBLISH_FIELDS = (
     # tool.call
     "tool_id", "tool_version", "retry_number", "error_class",
     "target_resource", "bytes_out",
+    #   finished_at: a timestamp, not prompt or response text, so the
+    #   no-free-text rule does not apply. It is the only way to get a tool
+    #   call's real duration on the stream (finished_at - event_time), which
+    #   the brief asks us to cross-check against latency_ms. Agreed 22 Nov.
+    "finished_at",
     # session.start
     "task_id", "task_category", "expected_tool_categories",
 )
