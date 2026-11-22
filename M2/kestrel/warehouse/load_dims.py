@@ -129,3 +129,32 @@ def build_dim_date(earliest, latest) -> pd.DataFrame:
     assert dim["date_key"].is_unique, "dim_date: duplicate date_key"
     assert (pd.Series(days).diff().dropna() == pd.Timedelta(days=1)).all(), "dim_date: a day is missing"
     return dim
+
+
+
+# ---------- dim_time ----------
+DIM_TIME_COLUMNS = ["time_key", "hour", "hour_label", "hour_band"]
+
+
+def hour_band(hour: int) -> str:
+    """Named band for an hour of the day (UTC): night 0-5, morning 6-11,
+    afternoon 12-17, evening 18-23."""
+    if hour < 6:
+        return "night"
+    if hour < 12:
+        return "morning"
+    if hour < 18:
+        return "afternoon"
+    return "evening"
+
+
+def build_dim_time() -> pd.DataFrame:
+    """One row per hour of the day (UTC). time_key = the hour, 0-23."""
+    dim = pd.DataFrame({"hour": range(24)})
+    dim["time_key"] = dim["hour"]
+    dim["hour_label"] = dim["hour"].map(lambda h: f"{h:02d}:00-{h:02d}:59")
+    dim["hour_band"] = dim["hour"].map(hour_band)
+    dim = dim[DIM_TIME_COLUMNS]
+
+    assert len(dim) == 24 and dim["time_key"].is_unique, "dim_time: must be 24 unique hours"
+    return dim
