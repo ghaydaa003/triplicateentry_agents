@@ -1,0 +1,99 @@
+# Kestrel – Milestone 2: Contracts, Warehouse, Storage, Kafka, Spark
+
+Team: **Ghaydaa** (Team Lead), **Mariam Hesham**, **Mariam Nehad**.
+
+Milestone 2 builds on the Milestone 1 cleaning module: contracts at every door, a PostgreSQL star
+schema, a live Kafka feed, and the analysis redone in Spark. `M1/` is finished and is not edited.
+
+> Status: setup skeleton (22 Nov). Each member fills in their own files on their own branch.
+
+---
+
+## 1. Run it from a clean clone
+
+**You need:** Git, Python 3.11+, Java 17+ (for Spark), and Docker Desktop (running).
+On Windows, run everything inside WSL Ubuntu (Spark does not run well on native Windows),
+or use the `spark` container (section 4).
+
+```bash
+git clone https://github.com/ghaydaa003/triplicateentry_agents.git
+cd triplicateentry_agents/M2
+
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+**Raw data.** Put the 11 files of the telemetry pack **directly** in `data/raw/`:
+```bash
+unzip "<path>/dataset_project.zip" -d data/raw
+mv data/raw/kestrel-telemetry-pack-v1/* data/raw/ && rmdir data/raw/kestrel-telemetry-pack-v1
+ls data/raw        # 11 files, including stream_events.json and incident_labels.csv
+```
+
+**Services** (Postgres, Adminer, Kafka, and the three Kafka topics):
+```bash
+docker compose up -d
+docker compose ps                 # postgres + kafka (healthy), kafka-init exited (0)
+docker compose logs kafka-init    # lists the three topics
+```
+
+**Milestone 1 cleaning** (rebuilds `data/interim/` and `data/curated/`, about 1 minute):
+```bash
+python run_pipeline.py
+```
+
+**Adminer:** http://localhost:8080 — System `PostgreSQL`, Server `postgres`, user / password / database `kestrel`.
+
+---
+
+## 2. Services and connections
+
+| Service | From your machine | From another container |
+|---|---|---|
+| PostgreSQL | `localhost:5432` | `postgres:5432` |
+| Kafka | `localhost:9092` | `kafka:29092` |
+| Adminer | http://localhost:8080 | – |
+
+`kestrel/common.py` reads `DATABASE_URL` and `KAFKA_BOOTSTRAP` from the environment and falls
+back to the `localhost` addresses above.
+
+Kafka topics (Dataset Description, Appendix B), created automatically by `kafka-init`:
+
+| Topic | Partitions | Key |
+|---|---:|---|
+| `kestrel.agent.events` (raw) | 3 | `session_id` |
+| `kestrel.agent.events.curated` | 1 | `session_id` |
+| `kestrel.agent.events.rejected` | 1 | `session_id` |
+
+To start from empty (database and topics): `docker compose down -v` then `docker compose up -d`.
+
+---
+
+## 3. Code layout and owners
+
+| Path | What it does | Owner |
+|---|---|---|
+| `kestrel/common.py` | M1 helpers + reject Enum, constants, topics, `PUBLISH_FIELDS` | Ghaydaa |
+| `kestrel/*.py` (activity, network, policy, …) | Milestone 1 cleaning modules, copied unchanged | as in M1 |
+| `run_pipeline.py` | Milestone 1 pipeline, copied unchanged | Ghaydaa |
+| `kestrel/contracts/` | Pydantic models, Pandera zone schemas, quarantine writer | Ghaydaa |
+| `kestrel/warehouse/ddl.sql`, `load_facts.py` | Star schema; session, prompt-turn, tool-call, rejected facts | Ghaydaa |
+| `kestrel/warehouse/load_dims.py` | The six dimensions | Mariam Hesham |
+| `kestrel/warehouse/load_security_facts.py` | Network-flow, sandbox-decision, SIEM-alert facts | Mariam Nehad |
+| `kestrel/storage/` | Partitioned Parquet, CSV benchmark, DuckDB policy flatten, source catalogue | Mariam Hesham |
+| `kestrel/stream/` | Kafka producer and consumer (+ bonus windows) | Mariam Nehad |
+| `kestrel/spark/` | Ten analyses, eleven metrics, explain() notes | all three |
+| `tests/` | Broken-input demo, run-twice idempotency test, no-free-text-on-stream test | Ghaydaa / Nehad |
+
+**Git:** one branch per person (`ghaydaa/warehouse`, `hesham/dims`, `nehad/stream`), merged into
+`main` every evening. Only edit your own files; ask before changing `common.py` or `ddl.sql`.
+
+---
+
+## 4. Spark without a local Java install
+
+```bash
+docker compose --profile spark build spark
+docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_df
+```

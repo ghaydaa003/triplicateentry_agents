@@ -1,0 +1,1 @@
+-- DuckDB queries over the partitioned Parquet files. Owner: Mariam Hesham.

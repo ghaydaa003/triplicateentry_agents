@@ -1,0 +1,2 @@
+-- Star schema for Milestone 2 (PostgreSQL). Owner: Ghaydaa.
+-- 6 dimensions, 7 facts, 4 aggregates. See section 5 of the M2 guides.
