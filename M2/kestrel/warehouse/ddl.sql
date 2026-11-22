@@ -51,6 +51,30 @@ CREATE TABLE IF NOT EXISTS dim_tenant (
 CREATE INDEX IF NOT EXISTS ix_dim_tenant_canonical ON dim_tenant (canonical_tenant_id);
 
 
+-- One row per tool version. 17 rows, not the 18 lines tools.csv has: line 6
+-- is an exact duplicate of line 5 and M1 rejected it (finding H-08). Say so in
+-- the dictionary, since the overview quotes 18.
+CREATE TABLE IF NOT EXISTS dim_tool (
+    tool_id           TEXT    NOT NULL,
+    tool_version      TEXT    NOT NULL,
+    tool_name         TEXT,
+    tool_category     TEXT,
+    risk_tier         TEXT,
+    requires_approval BOOLEAN,
+    owner_team        TEXT,
+    quality_flags     TEXT,
+    source_file       TEXT    NOT NULL,
+    source_format     TEXT    NOT NULL,
+    source_line       INTEGER NOT NULL,
+    PRIMARY KEY (tool_id, tool_version),
+    CONSTRAINT ck_tool_category CHECK (tool_category IS NULL OR tool_category IN (
+        'retrieval', 'database', 'shell', 'network', 'filesystem',
+        'messaging', 'code_exec')),
+    CONSTRAINT ck_tool_risk_tier CHECK (risk_tier IS NULL OR risk_tier IN (
+        'low', 'medium', 'high', 'critical'))
+);
+
+
 -- PATTERN 1: a versioned dimension.
 -- Natural key (agent_id, release_version), because an agent is not one thing
 -- over time - it is a series of released versions.
@@ -140,7 +164,6 @@ CREATE TABLE IF NOT EXISTS policy_egress_allow (
     PRIMARY KEY (sandbox_profile_id, policy_version, host_pattern)
 );
 
--- TODO Hesham: dim_tool     grain one tool version, key (tool_id, tool_version)
 -- TODO Hesham: dim_date     grain one day,          key date_key
 --              NOTE: build the range through 2026-04-01, not 2026-03-31. The
 --              stream replays the first half hour of April 1 and those rows
@@ -165,6 +188,9 @@ CREATE TABLE IF NOT EXISTS fact_session (
     agent_id                 TEXT        NOT NULL,
     release_version          TEXT        NOT NULL,
     agent_sk                 BIGINT      REFERENCES dim_agent (agent_sk),
+    -- denormalised from dim_agent, same as the other two facts: it lets the
+    -- policy FK resolve from this row alone. Justify it in the dictionary.
+    sandbox_profile_id       TEXT,
     policy_version_applied   INTEGER,
     task_id                  TEXT,
     task_category            TEXT,
@@ -181,7 +207,9 @@ CREATE TABLE IF NOT EXISTS fact_session (
     risk_indicators          TEXT,                 -- pipe-separated, from M1
     ingest_time_utc          TIMESTAMPTZ,
     source_file              TEXT        NOT NULL,
-    source_format            TEXT        NOT NULL
+    source_format            TEXT        NOT NULL,
+    CONSTRAINT fk_session_policy FOREIGN KEY (sandbox_profile_id, policy_version_applied)
+        REFERENCES dim_policy (sandbox_profile_id, policy_version)
 );
 CREATE INDEX IF NOT EXISTS ix_fact_session_start ON fact_session (start_time_utc);
 CREATE INDEX IF NOT EXISTS ix_fact_session_agent ON fact_session (agent_id, release_version);
@@ -274,8 +302,8 @@ CREATE TABLE IF NOT EXISTS fact_tool_call (
     source_file             TEXT        NOT NULL,
     source_format           TEXT        NOT NULL,
     source_line             BIGINT      NOT NULL,
-    -- the FK to dim_tool is added at the bottom of this file, once that
-    -- table exists - see DEFERRED CONSTRAINTS
+    CONSTRAINT fk_call_tool FOREIGN KEY (tool_id, tool_version)
+        REFERENCES dim_tool (tool_id, tool_version),
     CONSTRAINT fk_call_policy FOREIGN KEY (sandbox_profile_id, policy_version_applied)
         REFERENCES dim_policy (sandbox_profile_id, policy_version),
     CONSTRAINT ck_call_status CHECK (status IN ('success', 'failure', 'denied', 'timeout')),
@@ -353,6 +381,62 @@ CREATE TABLE IF NOT EXISTS fact_rejected_record (
 --   row_count, ingested_at
 
 
+
+-- =========================================================================
+-- STREAM LANDING TABLE
+-- Owner of the loader: Mariam Nehad. The TABLE lives here so the whole schema
+-- is in one file and the data dictionary has one place to describe it.
+--
+-- Accepted Kafka messages land here. event_id is the primary key, so the
+-- database enforces deduplication as well as the consumer does - at-least-once
+-- delivery means the same event_id can arrive twice and the second must not
+-- create a second row. UNIQUE (source_file, source_line) matches the natural
+-- key used for stream rejects in fact_rejected_record.
+--
+-- No foreign keys to dim_agent or dim_tenant on purpose: this is a landing
+-- table for the live feed, which replays 2026-04-01 and may carry an agent
+-- version the batch dimensions have not seen. An unknown agent is refused by
+-- the consumer as UNKNOWN_AGENT_ID, not by a constraint that would stop the
+-- whole batch insert.
+CREATE TABLE IF NOT EXISTS stream_curated_event (
+    event_id                 TEXT PRIMARY KEY,      -- dedup is enforced by the database too
+    session_id               TEXT NOT NULL,
+    tenant_id                TEXT NOT NULL,
+    agent_id                 TEXT NOT NULL,
+    release_version          TEXT NOT NULL,
+    sandbox_instance_id      TEXT,
+    event_type               TEXT NOT NULL,
+    status                   TEXT,
+    sequence_number          INTEGER NOT NULL,
+    latency_ms               BIGINT,
+    turn_index               INTEGER,
+    model_id                 TEXT,
+    content_source           TEXT,
+    finish_reason            TEXT,
+    injection_indicators     TEXT,
+    input_tokens             BIGINT,
+    output_tokens            BIGINT,
+    tool_id                  TEXT,
+    tool_version             TEXT,
+    retry_number             INTEGER,
+    error_class              TEXT,
+    target_resource          TEXT,
+    bytes_out                BIGINT,
+    task_id                  TEXT,
+    task_category            TEXT,
+    expected_tool_categories TEXT,
+    event_time_utc           TIMESTAMPTZ NOT NULL,
+    ingest_time_utc          TIMESTAMPTZ NOT NULL,
+    finished_at_utc          TIMESTAMPTZ,
+    lateness_s               DOUBLE PRECISION NOT NULL,
+    quality_flags            TEXT,
+    source_file              TEXT NOT NULL,
+    source_line              BIGINT NOT NULL,
+    kafka_partition          INTEGER,
+    kafka_offset             BIGINT,
+    CONSTRAINT uq_stream_curated_line UNIQUE (source_file, source_line)
+);
+
 -- =========================================================================
 -- DEFERRED CONSTRAINTS
 --
@@ -365,14 +449,15 @@ CREATE TABLE IF NOT EXISTS fact_rejected_record (
 -- like. Re-run it after Hesham pushes a dimension and the keys appear.
 -- =========================================================================
 
-DO $$
-BEGIN
-    IF to_regclass('public.dim_tool') IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_call_tool')
-    THEN
-        ALTER TABLE fact_tool_call
-            ADD CONSTRAINT fk_call_tool FOREIGN KEY (tool_id, tool_version)
-            REFERENCES dim_tool (tool_id, tool_version);
-        RAISE NOTICE 'added fk_call_tool -> dim_tool';
-    END IF;
-END $$;
+-- None outstanding: dim_tool landed, so fact_tool_call's FK is inline again.
+-- Keep this pattern for the next one (the aggregates will want dim_date):
+--
+--   DO $$
+--   BEGIN
+--       IF to_regclass('public.dim_date') IS NOT NULL
+--          AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_x_date')
+--       THEN
+--           ALTER TABLE <table> ADD CONSTRAINT fk_x_date
+--               FOREIGN KEY (date_key) REFERENCES dim_date (date_key);
+--       END IF;
+--   END $$;
