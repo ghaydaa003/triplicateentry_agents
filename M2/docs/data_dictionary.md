@@ -88,7 +88,36 @@ Types are PostgreSQL types. "Source" says where each column comes from.
 - Rows are sorted by (`tool_id`, `tool_version`) so a rebuild is identical. The sort is textual, so it is not a "newer version" order.
 
 ### 1.4 dim_policy and its bridge tables
-_to do (steps 3 and 5)_
+**dim_policy.** Grain: one row per policy version. Key: (`sandbox_profile_id`, `policy_version`), primary key; no surrogate (facts reference the policy by `policy_version_applied`, and a generated number would renumber on reload). Rows: 10.
+**Built by:** `storage/duckdb_policies.flatten_policies` (DuckDB `read_json_auto` + SQL), checked against the M1 pandas flatten `policy.load_policies`.
+
+| Column | Type | Source | Notes |
+|---|---|---|---|
+| sandbox_profile_id | TEXT, PK part 1 | json | `sp_*` |
+| policy_version | INTEGER, PK part 2 | json | |
+| valid_from_utc | TIMESTAMPTZ | json `valid_from` | |
+| valid_to_utc | TIMESTAMPTZ | json `valid_to` | as written in the file; **null = current version** |
+| effective_to_utc | TIMESTAMPTZ | derived | end used for "which version was in force": if a newer version of the same profile starts before `valid_to`, the older one ends there (M1 H-15) |
+| has_network_block | BOOLEAN | derived | false = the version has no network block = **no egress allowed at all** (H-16) |
+| denied_ports | TEXT | json `network.denied_ports` | pipe-separated, e.g. `22\|23\|445\|3389` |
+| max_egress_mb | INTEGER | json `network.max_egress_mb` | null when there is no network block |
+| read_scope / write_scope | TEXT | json `filesystem.*` | pipe-separated paths |
+| max_runtime_s / max_memory_mb | INTEGER | json `resources.*` | |
+| escalation_allowed | BOOLEAN | json | |
+| quality_flags | TEXT | derived | `valid_to_clipped`, `no_network_block` |
+| source_file / source_format / source_line | TEXT / TEXT / INTEGER | derived | `sandbox_policies.json`, `json`, position of the object in the JSON list (from 1) |
+
+**policy_tool_allow** (33 rows): one row per (profile, version, allowed `tool_id`), from `UNNEST(allowed_tools)`.
+**policy_egress_allow** (19 rows): one row per (profile, version, `host_pattern`), from `UNNEST(network.egress_allowlist)`, lower-cased and trimmed. Patterns can be wildcards (`*.public-data.example`) and must be **matched** (fnmatch / LIKE with `*`→`%`), never compared as strings.
+
+**Decisions**
+- Validity dates are kept as ordinary columns (not hidden in a surrogate-key scheme), because every policy question is "which version was in force at this timestamp?". With plain columns that is a readable `event_time >= valid_from_utc AND (effective_to_utc IS NULL OR event_time < effective_to_utc)` instead of a self-join.
+- The current version has `valid_to_utc` = **null**, not a far-future sentinel such as 9999-12-31: null says honestly "no end yet"; queries handle it with `IS NULL OR …`.
+- The flatten is done in DuckDB, not by hand: `read_json_auto` keeps the nested objects as STRUCT/list columns, `network.max_egress_mb`-style dot access flattens them, `UNNEST` turns lists into rows, and `LEAD() OVER (PARTITION BY profile ORDER BY valid_from)` applies the overlap rule.
+- A version with no network block produces no egress rows, but it is **not lost**: it stays in dim_policy with `has_network_block = false`, so every flow under it counts as an egress violation.
+- Check against M1: identical row counts (10 / 33 / 19), identical validity windows, `effective_to_utc`, flags and line numbers, and identical tool and egress rows. The only apparent difference, `max_egress_mb`, is a type artefact: pandas widens the column to float because one value is null (50.0 vs 50); compared as numbers there are 0 differences.
+- Load: dim_policy is upserted (facts reference it). The bridges have only key columns and nothing references them, so they are replaced whole (delete-then-insert in one transaction); this is idempotent and also removes rows that disappear from the file.
+- Over the data period (2026-01-30 → 2026-04-01) every profile has a version in force, with no gaps. Activity without an effective policy therefore comes from agents whose profile is missing from the file (ag_019, H-07), not from gaps in the windows.
 
 ### 1.5 dim_date and dim_time
 **dim_date.** Grain: one row per calendar day (UTC). Key: `date_key` INTEGER = YYYYMMDD. Rows: 120 (2026-01-01 → 2026-04-30). Built by `load_dims.build_dim_date(earliest, latest)`; no calendar file exists.
