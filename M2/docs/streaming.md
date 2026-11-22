@@ -111,4 +111,26 @@ re-reads everything and skips it all as already written (the tables do not chang
 
 ## 6. The late-start test
 
-_To be filled in with the two runs (earliest / latest)._
+**Test:** the producer was run to completion first (all 9,574 records and EOS on the raw topic),
+and only then was the consumer started. Three runs, 20 s idle timeout each:
+
+| Run | Consumer group | `auto_offset_reset` | Committed offset before the run? | Records read | Result |
+|---|---|---|---|---:|---|
+| 1 | `late-earliest` (new) | `earliest` | no | 9,574 | 8,929 accepted, 645 rejected, EOS seen |
+| 2 | `late-latest` (new) | `latest` | no | 0 | waited 20 s, nothing to read, EOS not seen |
+| 3 | `late-earliest` (same as run 1) | `earliest` | yes, at the end of every partition | 0 | waited 20 s, nothing to read |
+
+**What `auto_offset_reset` did.** It only decides where a consumer group starts when that group has
+no committed offset yet. In run 1 the group was new, so `earliest` started at the oldest message
+still in the topic and the late consumer read the whole feed: nothing was lost by starting late,
+because Kafka keeps the messages. In run 2 the group was also new, but `latest` started at the end
+of the topic; everything had already been published before it, so it read nothing and just waited.
+Run 3 used the same group as run 1 with `earliest` again and still read nothing: the group now had
+a committed offset (at the end of each partition, committed after the writes in run 1), and **a
+committed offset always wins, so the setting was ignored entirely**. To re-read from the start you
+need a new group id (or delete the group's offsets); `--fresh` only empties our tables.
+
+**What we use.** The team consumer uses `earliest`: a consumer that starts late, or restarts after a
+crash with no committed offset, must still see every record. After that, the committed offsets
+decide, and committing only after the write is what makes a restart continue exactly where the last
+successful write ended.
