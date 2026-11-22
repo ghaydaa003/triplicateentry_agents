@@ -9,6 +9,8 @@ Finding IDs (L-xx) refer to docs/parts/lead.md.
 """
 from __future__ import annotations
 
+import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +84,46 @@ def parse_event_time(raw: pd.Series) -> tuple[pd.Series, pd.Series]:
 
     shape[out.isna()] = "invalid"  # e.g. 2026-02-30 matches the ISO shape but is not a real date
     return out, shape
+
+
+# Which quality flag each timestamp shape earns. Defined once so the batch
+# pipeline and the Kafka consumer tag the same shape the same way; without this
+# a dd/mm/yyyy row would carry ts_dmy_format in the parquet and nothing on the
+# stream, and the two would stop being comparable in the warehouse.
+SHAPE_QUALITY_FLAG = {"epoch_ms": "ts_epoch_ms", "dmy": "ts_dmy_format"}
+
+
+def parse_event_time_one(value) -> tuple[datetime | None, str]:
+    """One-value version of parse_event_time, for the Kafka consumer.
+
+    Lives next to its batch twin and reuses the SAME regexes above on purpose:
+    two copies of these patterns is how batch and stream drift apart.
+
+    Same shapes, same rules, so a record gets the same timestamp whether it
+    arrived in the parquet or on the stream:
+      iso       2026-04-01T00:04:23.595Z       -> converted to UTC
+      epoch_ms  1775001863595                  -> Unix epoch milliseconds (L-08)
+      dmy       01/04/2026 00:04:23            -> day-first, read as UTC (L-09)
+      invalid   anything else, or an impossible date -> None, MALFORMED_TIMESTAMP
+
+    Returns (UTC datetime or None, shape name). Map the shape through
+    SHAPE_QUALITY_FLAG to get the quality flag the batch pipeline would add.
+
+    Verified against parse_event_time in tests/test_stream_batch_parser_agreement.py.
+    """
+    if value is None or isinstance(value, bool):
+        return None, "invalid"
+    s = str(value).strip()
+    try:
+        if re.fullmatch(_ISO_RE, s):
+            return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc), "iso"
+        if re.fullmatch(_EPOCH_MS_RE, s):
+            return datetime.fromtimestamp(int(s) / 1000, tz=timezone.utc), "epoch_ms"
+        if re.fullmatch(_DMY_RE, s):
+            return datetime.strptime(s, "%d/%m/%Y %H:%M:%S").replace(tzinfo=timezone.utc), "dmy"
+    except ValueError:              # e.g. 2026-02-30: right shape, not a real date
+        pass
+    return None, "invalid"
 
 
 def parse_iso(raw: pd.Series) -> pd.Series:
