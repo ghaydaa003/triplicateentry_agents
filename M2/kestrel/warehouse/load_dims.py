@@ -2,7 +2,7 @@
 
 Owner: Mariam Hesham."""
 from __future__ import annotations
-
+from pathlib import Path
 import pandas as pd
 from kestrel import reference
 
@@ -158,3 +158,41 @@ def build_dim_time() -> pd.DataFrame:
 
     assert len(dim) == 24 and dim["time_key"].is_unique, "dim_time: must be 24 unique hours"
     return dim
+
+
+
+# ---------- loading into PostgreSQL ----------
+DIM_KEYS = {
+    "dim_tenant": ["tenant_id"],
+    "dim_tool": ["tool_id", "tool_version"],
+    "dim_agent": ["agent_sk"],
+}
+
+
+def load_dimensions(engine=None, raw_dir=None) -> dict:
+    """Build the dimensions from the raw files and upsert them into PostgreSQL.
+    Order matters: dim_tenant first, because dim_agent has a foreign key to it.
+    Uses the shared upsert (ON CONFLICT ... DO UPDATE), so running it twice
+    leaves every table identical. Returns {table: rows written}."""
+    from kestrel import policy
+    from kestrel.common import RAW_DIR
+    from kestrel.warehouse.load_facts import make_engine, upsert
+
+    raw = Path(raw_dir) if raw_dir else RAW_DIR
+    engine = engine or make_engine()
+
+    tenants, _ = reference.load_tenants(raw / "tenants.csv")
+    tools, _ = reference.load_tools(raw / "tools.csv")
+    prices, _ = reference.load_model_pricing(raw / "model_pricing.csv")
+    policy_versions, _, _, _ = policy.load_policies(raw / "sandbox_policies.json")
+    agents, _ = reference.load_agents(raw / "agents.csv",
+                                      known_tenants=tenants["tenant_id"],
+                                      known_models=prices["model_id"],
+                                      known_profiles=policy_versions["sandbox_profile_id"])
+
+    tables = [
+        ("dim_tenant", build_dim_tenant(tenants)),
+        ("dim_tool", build_dim_tool(tools)),
+        ("dim_agent", build_dim_agent(agents)),
+    ]
+    return {name: upsert(engine, name, df, DIM_KEYS[name]) for name, df in tables}
