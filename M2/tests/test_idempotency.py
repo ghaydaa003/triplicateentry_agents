@@ -46,9 +46,35 @@ def _engine():
         pytest.skip(f"no Postgres reachable: {exc}")
 
 
+REQUIRED_DIMENSIONS = ["dim_tenant", "dim_agent", "dim_tool",
+                       "dim_policy", "dim_date", "dim_time"]
+
+
 @pytest.fixture(scope="module")
 def engine():
-    return _engine()
+    """A database with the schema applied AND the dimensions loaded.
+
+    The facts carry foreign keys into all six dimensions, so a fact row cannot
+    be inserted before the dimension row it points at exists. That is the
+    constraint doing its job, not a bug - but it means this test cannot run on
+    an empty warehouse, so it skips with a message naming what is missing
+    rather than failing and looking like broken code.
+    """
+    from sqlalchemy import text
+
+    engine = _engine()
+    empty = []
+    with engine.connect() as conn:
+        for table in REQUIRED_DIMENSIONS:
+            try:
+                if conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 0:
+                    empty.append(table)
+            except Exception:                      # noqa: BLE001
+                empty.append(f"{table} (missing)")
+    if empty:
+        pytest.skip("dimensions not loaded yet: " + ", ".join(empty)
+                    + " - run the dimension loaders first (owner: Mariam Hesham)")
+    return engine
 
 
 @pytest.fixture(scope="module")
