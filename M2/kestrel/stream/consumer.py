@@ -250,6 +250,8 @@ class StreamJudge:
 
 # =====================================================================================
 # 3. The curated table (one row per accepted stream event)
+#    Defined in kestrel/warehouse/ddl.sql as stream_curated_event (PK event_id,
+#    UNIQUE (source_file, source_line)). These are the columns the consumer fills.
 # =====================================================================================
 CURATED_FIELDS = [
     "event_id", "session_id", "tenant_id", "agent_id", "release_version",
@@ -260,46 +262,6 @@ CURATED_FIELDS = [
     "expected_tool_categories",
 ]
 
-CURATED_DDL = """
-CREATE TABLE IF NOT EXISTS stream_curated_event (
-    event_id                 TEXT PRIMARY KEY,      -- dedup is enforced by the database too
-    session_id               TEXT NOT NULL,
-    tenant_id                TEXT NOT NULL,
-    agent_id                 TEXT NOT NULL,
-    release_version          TEXT NOT NULL,
-    sandbox_instance_id      TEXT,
-    event_type               TEXT NOT NULL,
-    status                   TEXT,
-    sequence_number          INTEGER NOT NULL,
-    latency_ms               BIGINT,
-    turn_index               INTEGER,
-    model_id                 TEXT,
-    content_source           TEXT,
-    finish_reason            TEXT,
-    injection_indicators     TEXT,
-    input_tokens             BIGINT,
-    output_tokens            BIGINT,
-    tool_id                  TEXT,
-    tool_version             TEXT,
-    retry_number             INTEGER,
-    error_class              TEXT,
-    target_resource          TEXT,
-    bytes_out                BIGINT,
-    task_id                  TEXT,
-    task_category            TEXT,
-    expected_tool_categories TEXT,
-    event_time_utc           TIMESTAMPTZ NOT NULL,
-    ingest_time_utc          TIMESTAMPTZ NOT NULL,
-    finished_at_utc          TIMESTAMPTZ,
-    lateness_s               DOUBLE PRECISION NOT NULL,
-    quality_flags            TEXT,
-    source_file              TEXT NOT NULL,
-    source_line              BIGINT NOT NULL,
-    kafka_partition          INTEGER,
-    kafka_offset             BIGINT,
-    CONSTRAINT uq_stream_curated_line UNIQUE (source_file, source_line)
-);
-"""
 
 REJECT_COLS = ["source_file", "source_format", "line_number", "record_key", "reason",
                "detail", "raw_payload", "ingest_channel"]
@@ -316,11 +278,11 @@ class Store:
         import psycopg2
         self.conn = psycopg2.connect(url.replace("postgresql+psycopg2://", "postgresql://"))
         with self.conn, self.conn.cursor() as cur:
-            cur.execute(CURATED_DDL)
-            cur.execute("SELECT to_regclass('fact_rejected_record')")
-            if cur.fetchone()[0] is None:
-                raise SystemExit("fact_rejected_record does not exist: apply ddl.sql first "
-                                 "(see docs/streaming.md, 'How to run').")
+            for table in ("stream_curated_event", "fact_rejected_record"):   # both in ddl.sql
+                cur.execute("SELECT to_regclass(%s)", (table,))
+                if cur.fetchone()[0] is None:
+                    raise SystemExit(f"{table} does not exist: apply ddl.sql first "
+                                     "(see docs/streaming.md, 'How to run').")
 
     def wipe_stream_rows(self):
         with self.conn, self.conn.cursor() as cur:
