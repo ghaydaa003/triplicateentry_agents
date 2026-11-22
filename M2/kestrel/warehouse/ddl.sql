@@ -14,14 +14,15 @@
 -- =========================================================================
 
 -- One row per tenant_id AS IT APPEARS IN tenants.csv - which is NOT quite the
--- same as one row per company. M1 found tn_004 is a duplicate entity of tn_003
--- (finding H-03), so canonical_tenant_id resolves the alias and the facts carry
--- the canonical id already: the activity table holds tn_001, tn_002, tn_003,
--- tn_005, tn_006 and never tn_004.
+-- same as one row per company. M1 finding H-01: tn_003 "NILEBANK Ltd." and
+-- tn_004 "nilebank" are the same company, so canonical_tenant_id resolves the
+-- alias. The facts already carry the canonical id - the activity table holds
+-- tn_001, tn_002, tn_003, tn_005, tn_006 and never tn_004.
 --
--- Consequence to respect in every tenant-level query: there are 6 rows here but
--- 5 real companies. Group or filter on canonical_tenant_id, or use is_canonical,
--- or tn_003's traffic gets reported as two tenants.
+-- So joining a fact on tenant_id is SAFE: it matches exactly one row.
+-- Joining on canonical_tenant_id is NOT: it matches both tn_003 and tn_004 and
+-- double-counts. is_canonical is for counting companies (6 rows, 5 companies),
+-- not for joining.
 CREATE TABLE IF NOT EXISTS dim_tenant (
     tenant_id            TEXT        PRIMARY KEY,
     canonical_tenant_id  TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
@@ -52,45 +53,76 @@ CREATE INDEX IF NOT EXISTS ix_dim_tenant_canonical ON dim_tenant (canonical_tena
 
 -- PATTERN 1: a versioned dimension.
 -- Natural key (agent_id, release_version), because an agent is not one thing
--- over time - it is a series of released versions. agent_sk is the surrogate
--- that the canonical model (Dataset Description section 5) asks facts to carry.
+-- over time - it is a series of released versions.
+--
+-- agent_sk is NOT a serial. M1 already assigns agent_sk = 1..n in
+-- reference.build_dim_agent, and the canonical activity table carries those
+-- exact values (21 distinct, 1..21). If Postgres generated its own numbers the
+-- facts would point at the wrong agent, and a reload would renumber and break
+-- the run-twice test. The value is loaded from Hesham's build, not invented here.
+--
+-- Type-2: valid_from_utc is the release's launch date, valid_to_utc the next
+-- release's launch date for the same agent (null for the latest), is_current
+-- marks it. Those windows are DERIVED from launch_date, not sourced - agents.csv
+-- has no attribute history. Say so in the data dictionary.
+--
+-- 21 rows, not the 22 the overview quotes: one version is a duplicate once the
+-- leading "v" is stripped (M1 finding H-06). Document the difference.
 CREATE TABLE IF NOT EXISTS dim_agent (
-    agent_sk                    BIGSERIAL PRIMARY KEY,
+    agent_sk                    INTEGER     PRIMARY KEY,   -- from M1, never generated
     agent_id                    TEXT        NOT NULL,
-    release_version             TEXT        NOT NULL,
+    release_version             TEXT        NOT NULL,      -- normalised, leading "v" stripped
+    tenant_id                   TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
+    sandbox_profile_id          TEXT        NOT NULL,
+    model_id                    TEXT        NOT NULL,
     agent_name                  TEXT,
     agent_type                  TEXT        NOT NULL,
-    model_id                    TEXT        NOT NULL,
-    tenant_id                   TEXT        NOT NULL,
-    sandbox_profile_id          TEXT        NOT NULL,
-    owner_team                  TEXT,
     autonomy_level              TEXT,
+    owner_team                  TEXT,
     max_tool_calls_per_session  INTEGER,
     launch_date                 DATE,
     is_deprecated               BOOLEAN,
+    valid_from_utc              TIMESTAMPTZ,               -- Type-2: derived from launch_date
+    valid_to_utc                TIMESTAMPTZ,               -- null on the latest release
+    is_current                  BOOLEAN     NOT NULL,
+    quality_flags               TEXT,
     source_file                 TEXT        NOT NULL,
     source_format               TEXT        NOT NULL,
-    CONSTRAINT uq_dim_agent_nk UNIQUE (agent_id, release_version)
+    source_line                 INTEGER     NOT NULL,
+    CONSTRAINT uq_dim_agent_nk UNIQUE (agent_id, release_version),
+    CONSTRAINT ck_agent_type CHECK (agent_type IS NULL OR agent_type IN (
+        'research', 'support', 'ops', 'analytics', 'coding')),
+    CONSTRAINT ck_agent_autonomy CHECK (autonomy_level IS NULL OR autonomy_level IN (
+        'supervised', 'semi_autonomous', 'autonomous'))
 );
+CREATE INDEX IF NOT EXISTS ix_dim_agent_nk ON dim_agent (agent_id, release_version);
 
 -- The policy dimension. Validity dates stay ORDINARY COLUMNS, as the brief
 -- requires: every question about a policy is "which version was in force at
 -- this timestamp", and plain columns make that a readable BETWEEN rather than
 -- a self-join. Justify this in the data dictionary.
+-- No surrogate key here on purpose. M1 never assigns one, the facts reference
+-- the policy by (sandbox_profile_id, policy_version_applied), and a BIGSERIAL
+-- would renumber on reload and break the run-twice test for nothing.
 CREATE TABLE IF NOT EXISTS dim_policy (
-    policy_sk           BIGSERIAL PRIMARY KEY,
     sandbox_profile_id  TEXT        NOT NULL,
     policy_version      INTEGER     NOT NULL,
-    valid_from          TIMESTAMPTZ NOT NULL,
-    valid_to            TIMESTAMPTZ,              -- NULL = still current
+    valid_from_utc      TIMESTAMPTZ NOT NULL,
+    valid_to_utc        TIMESTAMPTZ,              -- NULL = still current
+    effective_to_utc    TIMESTAMPTZ,              -- after M1's overlap rule
+    has_network_block   BOOLEAN     NOT NULL,     -- false = no egress allowed at all
+    denied_ports        TEXT,                     -- pipe-separated, as flattened
     max_egress_mb       INTEGER,
+    read_scope          TEXT,
+    write_scope         TEXT,
     max_runtime_s       INTEGER,
     max_memory_mb       INTEGER,
     escalation_allowed  BOOLEAN     NOT NULL,
-    denies_all_egress   BOOLEAN     NOT NULL,     -- no network block = no egress at all
+    quality_flags       TEXT,
     source_file         TEXT        NOT NULL,
     source_format       TEXT        NOT NULL,
-    CONSTRAINT uq_dim_policy_nk UNIQUE (sandbox_profile_id, policy_version)
+    source_line         INTEGER     NOT NULL,
+    PRIMARY KEY (sandbox_profile_id, policy_version)
 );
 
 -- Bridge tables from the DuckDB flatten: one row per allowed tool / destination.
