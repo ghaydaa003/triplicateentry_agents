@@ -166,16 +166,36 @@ DIM_KEYS = {
     "dim_tenant": ["tenant_id"],
     "dim_tool": ["tool_id", "tool_version"],
     "dim_agent": ["agent_sk"],
+    "dim_policy": ["sandbox_profile_id", "policy_version"],
 }
 
 
+def replace_bridge(engine, table: str, df: pd.DataFrame) -> int:
+    """Load a bridge table by delete-then-insert in one transaction.
+    Bridges have only key columns (nothing to update) and no table references
+    them, so replacing them whole is safe and leaves exactly what the file says."""
+    from sqlalchemy import text
+
+    cols = list(df.columns)
+    insert = text(f"INSERT INTO {table} ({', '.join(cols)}) "
+                  f"VALUES ({', '.join(':' + c for c in cols)})")
+    rows = df.astype(object).where(pd.notna(df), None).to_dict("records")
+    with engine.begin() as conn:
+        conn.execute(text(f"DELETE FROM {table}"))
+        if rows:
+            conn.execute(insert, rows)
+    return len(rows)
+
+
 def load_dimensions(engine=None, raw_dir=None) -> dict:
-    """Build the dimensions from the raw files and upsert them into PostgreSQL.
-    Order matters: dim_tenant first, because dim_agent has a foreign key to it.
-    Uses the shared upsert (ON CONFLICT ... DO UPDATE), so running it twice
-    leaves every table identical. Returns {table: rows written}."""
+    """Build the dimensions from the raw files and load them into PostgreSQL.
+    Dimensions are upserted (ON CONFLICT ... DO UPDATE) because facts point at them;
+    the two policy bridges are replaced whole. Order: dim_tenant before dim_agent
+    (foreign key), dim_policy before its bridges. Running it twice changes nothing.
+    Returns {table: rows written}."""
     from kestrel import policy
     from kestrel.common import RAW_DIR
+    from kestrel.storage.duckdb_policies import flatten_policies
     from kestrel.warehouse.load_facts import make_engine, upsert
 
     raw = Path(raw_dir) if raw_dir else RAW_DIR
@@ -189,10 +209,15 @@ def load_dimensions(engine=None, raw_dir=None) -> dict:
                                       known_tenants=tenants["tenant_id"],
                                       known_models=prices["model_id"],
                                       known_profiles=policy_versions["sandbox_profile_id"])
+    policies = flatten_policies(raw / "sandbox_policies.json")
 
     tables = [
         ("dim_tenant", build_dim_tenant(tenants)),
         ("dim_tool", build_dim_tool(tools)),
         ("dim_agent", build_dim_agent(agents)),
+        ("dim_policy", policies["dim_policy"]),
     ]
-    return {name: upsert(engine, name, df, DIM_KEYS[name]) for name, df in tables}
+    written = {name: upsert(engine, name, df, DIM_KEYS[name]) for name, df in tables}
+    for bridge in ("policy_tool_allow", "policy_egress_allow"):
+        written[bridge] = replace_bridge(engine, bridge, policies[bridge])
+    return written
