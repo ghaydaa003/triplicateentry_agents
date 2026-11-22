@@ -27,16 +27,35 @@ parsed is decided later, and a failure there becomes MALFORMED_TIMESTAMP.
 """
 from __future__ import annotations
 
-from typing import Annotated, Literal, Optional, Union
+from typing import Annotated, Any, Literal, Mapping, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator,
+)
 
 from kestrel.common import RejectReason
 
 __all__ = [
     "ActivityBase", "SessionStart", "LlmTurn", "ToolCall",
-    "SessionEnd", "SessionError", "ActivityEvent", "reason_for",
+    "SessionEnd", "SessionError", "ActivityEvent",
+    "drop_nulls", "validate_record", "reason_for",
 ]
+
+
+def drop_nulls(record: Mapping[str, Any]) -> dict:
+    """Remove keys whose value is None, before validating.
+
+    Both sources hand us EVERY column on EVERY record: a parquet row has all
+    columns, and the stream's JSON carries null for the fields its event_type
+    does not use. So a session.start arrives with "tool_id": null.
+
+    Without this, extra="forbid" below would reject all 9,183 valid stream
+    records as SCHEMA_VIOLATION. Dropping nulls first keeps the useful half of
+    forbid: a genuinely unknown column with a REAL value still fails, which is
+    the schema change we want to catch. A null in a field that is required
+    simply goes missing, and that is MISSING_REQUIRED_FIELD - also correct.
+    """
+    return {k: v for k, v in record.items() if v is not None}
 
 
 class ActivityBase(BaseModel):
@@ -53,9 +72,22 @@ class ActivityBase(BaseModel):
     release_version: str = Field(min_length=1)
     sandbox_instance_id: Optional[str] = None
 
-    # raw strings on purpose - see the note at the top of this file
+    # Raw strings on purpose - see the note at the top of this file.
+    # The epoch-millisecond shape arrives as a JSON NUMBER on the stream (187
+    # of them). The batch parser accepts a number, so the model must too, or
+    # the stream would reject records the file keeps. The before-validator
+    # turns an int into its string form BEFORE the str check runs, so the
+    # field stays a plain str and the min_length constraint still applies.
     event_time: str = Field(min_length=1)
     ingest_time: str = Field(min_length=1)
+
+    @field_validator("event_time", "ingest_time", mode="before")
+    @classmethod
+    def _timestamp_to_str(cls, v):
+        # bool is a subclass of int in Python - never treat True as a time
+        if isinstance(v, int) and not isinstance(v, bool):
+            return str(v)
+        return v
 
     # "per session, from 1" (Dataset Description 3.5). A 0 or a negative
     # number is INVALID_NUMERIC_RANGE.
@@ -96,6 +128,13 @@ class ToolCall(ActivityBase):
     tool_id: str = Field(min_length=1)
     tool_version: Optional[str] = None
     finished_at: Optional[str] = None
+
+    @field_validator("finished_at", mode="before")
+    @classmethod
+    def _finished_to_str(cls, v):
+        if isinstance(v, int) and not isinstance(v, bool):
+            return str(v)
+        return v
     retry_number: int = Field(ge=0)        # 0 on the first attempt
     error_class: Optional[str] = None
     target_resource: Optional[str] = None
@@ -153,3 +192,21 @@ def reason_for(error: ValidationError) -> RejectReason:
             found.append(RejectReason.SCHEMA_VIOLATION.value)
 
     return RejectReason(pick_reason(found or [RejectReason.SCHEMA_VIOLATION.value]))
+
+
+# One adapter, built once. Both the parquet reader and the Kafka consumer go
+# through validate_record() so a record is judged identically either way.
+_ADAPTER: TypeAdapter = TypeAdapter(ActivityEvent)
+
+
+def validate_record(record: Mapping[str, Any]):
+    """Validate one record. Returns (model, None) or (None, RejectReason).
+
+    THE shared entry point. Do not call _ADAPTER or the models directly from
+    the reader or the consumer - if the two call sites diverge, batch rows and
+    stream rows stop being comparable, which is the whole thing this prevents.
+    """
+    try:
+        return _ADAPTER.validate_python(drop_nulls(record)), None
+    except ValidationError as exc:
+        return None, reason_for(exc)
