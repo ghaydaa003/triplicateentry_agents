@@ -13,6 +13,43 @@
 -- DIMENSIONS
 -- =========================================================================
 
+-- One row per tenant_id AS IT APPEARS IN tenants.csv - which is NOT quite the
+-- same as one row per company. M1 found tn_004 is a duplicate entity of tn_003
+-- (finding H-03), so canonical_tenant_id resolves the alias and the facts carry
+-- the canonical id already: the activity table holds tn_001, tn_002, tn_003,
+-- tn_005, tn_006 and never tn_004.
+--
+-- Consequence to respect in every tenant-level query: there are 6 rows here but
+-- 5 real companies. Group or filter on canonical_tenant_id, or use is_canonical,
+-- or tn_003's traffic gets reported as two tenants.
+CREATE TABLE IF NOT EXISTS dim_tenant (
+    tenant_id            TEXT        PRIMARY KEY,
+    canonical_tenant_id  TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
+    is_canonical         BOOLEAN     GENERATED ALWAYS AS (tenant_id = canonical_tenant_id) STORED,
+    tenant_name          TEXT,
+    industry             TEXT,
+    plan_tier            TEXT,
+    region               TEXT,
+    onboarded_at_utc     TIMESTAMPTZ,
+    is_active            BOOLEAN,
+    security_contact     TEXT,
+    quality_flags        TEXT,
+    source_file          TEXT        NOT NULL,
+    source_format        TEXT        NOT NULL,
+    source_line          INTEGER     NOT NULL,
+    -- NULL is allowed on all three: an invalid value becomes NULL plus a
+    -- quality flag rather than a rejected row. The CHECK stops a NEW bad
+    -- value getting in, it does not re-judge what cleaning already handled.
+    CONSTRAINT ck_tenant_industry CHECK (industry IS NULL OR industry IN (
+        'finance', 'healthcare', 'logistics', 'retail', 'public_sector')),
+    CONSTRAINT ck_tenant_plan_tier CHECK (plan_tier IS NULL OR plan_tier IN (
+        'starter', 'growth', 'enterprise')),
+    CONSTRAINT ck_tenant_region CHECK (region IS NULL OR region IN (
+        'eu-west-1', 'us-east-1', 'me-south-1'))
+);
+CREATE INDEX IF NOT EXISTS ix_dim_tenant_canonical ON dim_tenant (canonical_tenant_id);
+
+
 -- PATTERN 1: a versioned dimension.
 -- Natural key (agent_id, release_version), because an agent is not one thing
 -- over time - it is a series of released versions. agent_sk is the surrogate
@@ -71,8 +108,6 @@ CREATE TABLE IF NOT EXISTS policy_egress_allow (
     PRIMARY KEY (sandbox_profile_id, policy_version, host_pattern)
 );
 
--- TODO Hesham: dim_tenant   grain one tenant,       key tenant_id
---              NOTE: keep inactive tenants - some still have historical traffic.
 -- TODO Hesham: dim_tool     grain one tool version, key (tool_id, tool_version)
 -- TODO Hesham: dim_date     grain one day,          key date_key
 --              NOTE: build the range through 2026-04-01, not 2026-03-31. The
@@ -140,14 +175,21 @@ CREATE TABLE IF NOT EXISTS fact_rejected_record (
     reject_sk       BIGSERIAL   PRIMARY KEY,
     source_file     TEXT        NOT NULL,
     source_format   TEXT        NOT NULL,
-    line_number     BIGINT,
-    record_key      TEXT,                          -- event_id / flow_id / alert_id
+    -- NOT NULL and in the key on purpose: Postgres treats NULLs as DISTINCT in
+    -- a UNIQUE constraint, so a nullable key column means ON CONFLICT never
+    -- fires and the run-twice idempotency test fails. Batch has a line number
+    -- for every reject (verified: 0 nulls in M1 rejects.parquet) and the
+    -- stream carries the array position in the source_line Kafka header.
+    line_number     BIGINT      NOT NULL,
+    record_key      TEXT,                          -- event_id / flow_id / alert_id;
+                                                   -- NULL when unparseable, so it
+                                                   -- is NOT part of the key
     reason          TEXT        NOT NULL,          -- EXACTLY ONE of the eleven
     detail          TEXT,
     raw_payload     TEXT        NOT NULL,          -- original record as JSON
     ingest_channel  TEXT        NOT NULL,          -- batch | stream
     rejected_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT uq_reject_nk UNIQUE (source_file, line_number, record_key),
+    CONSTRAINT uq_reject_nk UNIQUE (source_file, line_number),
     CONSTRAINT ck_reject_channel CHECK (ingest_channel IN ('batch', 'stream')),
     CONSTRAINT ck_reject_reason CHECK (reason IN (
         'DUPLICATE_EVENT_ID', 'UNKNOWN_AGENT_ID', 'UNKNOWN_TENANT_ID',
