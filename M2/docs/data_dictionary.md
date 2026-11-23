@@ -88,7 +88,36 @@ Types are PostgreSQL types. "Source" says where each column comes from.
 - Rows are sorted by (`tool_id`, `tool_version`) so a rebuild is identical. The sort is textual, so it is not a "newer version" order.
 
 ### 1.4 dim_policy and its bridge tables
-_to do (steps 3 and 5)_
+**dim_policy.** Grain: one row per policy version. Key: (`sandbox_profile_id`, `policy_version`), primary key; no surrogate (facts reference the policy by `policy_version_applied`, and a generated number would renumber on reload). Rows: 10.
+**Built by:** `storage/duckdb_policies.flatten_policies` (DuckDB `read_json_auto` + SQL), checked against the M1 pandas flatten `policy.load_policies`.
+
+| Column | Type | Source | Notes |
+|---|---|---|---|
+| sandbox_profile_id | TEXT, PK part 1 | json | `sp_*` |
+| policy_version | INTEGER, PK part 2 | json | |
+| valid_from_utc | TIMESTAMPTZ | json `valid_from` | |
+| valid_to_utc | TIMESTAMPTZ | json `valid_to` | as written in the file; **null = current version** |
+| effective_to_utc | TIMESTAMPTZ | derived | end used for "which version was in force": if a newer version of the same profile starts before `valid_to`, the older one ends there (M1 H-15) |
+| has_network_block | BOOLEAN | derived | false = the version has no network block = **no egress allowed at all** (H-16) |
+| denied_ports | TEXT | json `network.denied_ports` | pipe-separated, e.g. `22\|23\|445\|3389` |
+| max_egress_mb | INTEGER | json `network.max_egress_mb` | null when there is no network block |
+| read_scope / write_scope | TEXT | json `filesystem.*` | pipe-separated paths |
+| max_runtime_s / max_memory_mb | INTEGER | json `resources.*` | |
+| escalation_allowed | BOOLEAN | json | |
+| quality_flags | TEXT | derived | `valid_to_clipped`, `no_network_block` |
+| source_file / source_format / source_line | TEXT / TEXT / INTEGER | derived | `sandbox_policies.json`, `json`, position of the object in the JSON list (from 1) |
+
+**policy_tool_allow** (33 rows): one row per (profile, version, allowed `tool_id`), from `UNNEST(allowed_tools)`.
+**policy_egress_allow** (19 rows): one row per (profile, version, `host_pattern`), from `UNNEST(network.egress_allowlist)`, lower-cased and trimmed. Patterns can be wildcards (`*.public-data.example`) and must be **matched** (fnmatch / LIKE with `*`→`%`), never compared as strings.
+
+**Decisions**
+- Validity dates are kept as ordinary columns (not hidden in a surrogate-key scheme), because every policy question is "which version was in force at this timestamp?". With plain columns that is a readable `event_time >= valid_from_utc AND (effective_to_utc IS NULL OR event_time < effective_to_utc)` instead of a self-join.
+- The current version has `valid_to_utc` = **null**, not a far-future sentinel such as 9999-12-31: null says honestly "no end yet"; queries handle it with `IS NULL OR …`.
+- The flatten is done in DuckDB, not by hand: `read_json_auto` keeps the nested objects as STRUCT/list columns, `network.max_egress_mb`-style dot access flattens them, `UNNEST` turns lists into rows, and `LEAD() OVER (PARTITION BY profile ORDER BY valid_from)` applies the overlap rule.
+- A version with no network block produces no egress rows, but it is **not lost**: it stays in dim_policy with `has_network_block = false`, so every flow under it counts as an egress violation.
+- Check against M1: identical row counts (10 / 33 / 19), identical validity windows, `effective_to_utc`, flags and line numbers, and identical tool and egress rows. The only apparent difference, `max_egress_mb`, is a type artefact: pandas widens the column to float because one value is null (50.0 vs 50); compared as numbers there are 0 differences.
+- Load: dim_policy is upserted (facts reference it). The bridges have only key columns and nothing references them, so they are replaced whole (delete-then-insert in one transaction); this is idempotent and also removes rows that disappear from the file.
+- Over the data period (2026-01-30 → 2026-04-01) every profile has a version in force, with no gaps. Activity without an effective policy therefore comes from agents whose profile is missing from the file (ag_019, H-07), not from gaps in the windows.
 
 ### 1.5 dim_date and dim_time
 **dim_date.** Grain: one row per calendar day (UTC). Key: `date_key` INTEGER = YYYYMMDD. Rows: 120 (2026-01-01 → 2026-04-30). Built by `load_dims.build_dim_date(earliest, latest)`; no calendar file exists.
@@ -129,15 +158,135 @@ _Ghaydaa and Nehad's tables; filled in from their notes._
 The M1 reject columns + `ingest_channel` (batch | stream) + `rejected_at_utc`; natural key (`source_file`, `line_number`).
 
 ## 3. Storage and catalogue
-_to do (steps 6–8): source_file_catalogue, partitioned Parquet, benchmark, file count._
+### 3.1 source_file_catalogue
+**Grain:** one row per raw file version. **Key:** (`source_file`, `content_sha256`). **Rows:** 11.
+**Built by:** `storage/catalogue.build_catalogue(RAW_DIR)`.
+
+| Column | Type | Notes |
+|---|---|---|
+| source_file | TEXT | file name |
+| source_path | TEXT | relative to M2 (`data/raw/…`), so it is the same on every machine |
+| source_format | TEXT | from the extension: csv, json, log, parquet |
+| size_bytes | BIGINT | |
+| content_sha256 | TEXT | SHA-256 of the file's bytes, read 1 MB at a time |
+| row_count | BIGINT | records, counted per format (see `row_count_rule`) |
+| row_count_rule | TEXT | how the count was made |
+| ingested_at | TIMESTAMPTZ | first time this exact file version was catalogued |
+
+**Decisions**
+- Rows are counted per format, not as raw lines: CSV records after the header with a CSV reader (a quoted line break stays one record), JSON list elements, non-empty log lines, Parquet rows from the file footer.
+- A JSON file may be a list or an envelope object: siem_alerts.json is `{generated_at, source, alerts: [...]}`, so its records are the 3,754 elements of `alerts`. The first version counted the envelope as 1 record; the cross-check against M1's read counts caught it. All 11 counts now match M1 (1,183,576 records in total).
+- Idempotent: keyed on (`source_file`, `content_sha256`) and loaded with "insert if new, otherwise leave alone", so a re-run keeps the first `ingested_at`, and a changed file gets a new row (the catalogue keeps history).
+
+### 3.2 Partitioned Parquet
+**Input:** the curated activity table (`M1/data/curated/canonical_activity.parquet`, 1,154,314 rows, 25 columns).
+**Written by:** `storage/parquet_write.write_partitioned(df, out_dir, layout)` to `data/parquet/activity_by_date/event_date=YYYY-MM-DD/`.
+**Chosen layout: partitioned by UTC event date (61 folders, 61 files).**
+
+- The partition columns are helper columns (`event_date`, and `tenant_part` for the rejected alternative), so the 25 original columns stay unchanged inside the files; reading back gives the same rows, cost total and violation count.
+- `tenant_part` = `tenant_id`, or `none` for the 1,319 SIEM alerts without a tenant (explicit, instead of pandas' `__HIVE_DEFAULT_PARTITION__`).
+- Re-running deletes the output folder first (guarded to stay inside `M2/data`), so two runs never leave two copies.
+
+### 3.3 Benchmark: CSV vs Parquet
+Same table, four storages, three queries, all run by DuckDB; median of 5 runs; all four storages return identical answers.
+
+| Storage | Files | Size (MB) | Q1 whole table (s) | Q2 one day (s) | Q3 one tenant (s) |
+|---|---|---|---|---|---|
+| CSV, 1 file | 1 | 259.2 | 0.2077 | 0.2085 | 0.1868 |
+| Parquet, 1 file | 1 | 41.9 | 0.0114 | 0.1020 | 0.0127 |
+| **Parquet by date** | **61** | **52.3** | **0.0112** | **0.0053** | **0.0136** |
+| Parquet by date + tenant | 326 | 56.4 | 0.0340 | 0.0185 | 0.0213 |
+
+**Findings**
+- Parquet is ~6× smaller than CSV (columnar storage and compression; CSV writes every value as text) and ~18× faster on a whole-table query (DuckDB reads only the 3 needed columns and parses no text).
+- Date partitioning makes a one-day query the fastest of all (0.005 s): DuckDB opens 1 of 61 folders (partition pruning). Without date folders, the single file must compute the date for every row first.
+- Adding tenant to the partition gave 326 small files; the per-file overhead made every query slower, including the per-tenant one it was meant to help. At this data size it does not pay off, so we partition by date only.
+- Partitioning costs space: one file 41.9 MB vs 52.3 MB in 61 files (compression works better on larger files, and every file repeats its own header and footer). The M1 file (34.1 MB) was written with stronger compression.
+- Caveat: times are from one laptop and small; compare ratios, not exact milliseconds.
+### 3.4 DuckDB over the Parquet lake
+`storage/duckdb_queries.sql`, run by `storage/duckdb_queries.run_queries()`: a view `activity` over all 61 day-folders (`hive_partitioning = true` turns `event_date=YYYY-MM-DD` folder names into a column), then three analytic queries (one week per day and type, LLM cost per tenant, tool-call violations per day in three states) and a pruning proof.
+
+**Proof of partition pruning** (`EXPLAIN ANALYZE … WHERE event_date = '2026-03-14'`): DuckDB applies the filter to the folder names (`File Filters: event_date = '2026-03-14'`), reports `Scanning Files: 1/61`, `Total Files Read: 1`, names that one file, and reads 31.4 kB of data to count the day's 19,178 rows.
+
+**Findings carried to the metrics**
+- 32,484 prompt turns have no cost (matches the M1 pipeline count). They are concentrated in tn_005: 20,991 of its 42,080 turns (50%), so a plain sum understates tn_005's spend. Metric 11 must explain and declare how they are treated.
+- Tool-call violations have three states per day (violation, compliant, unknown); unknown is ~200–330 calls a day and must be declared in metric 3's denominator.
 
 ## 4. Policies
 ### 4.1 Rejection reason precedence
 _to do_
 ### 4.2 Missing token counts
-_to do (metric 11)_
+**Policy: null-excluded.** A turn with a missing token count gets `cost_usd = NULL`, not 0 ("missing is not zero"; M1 `pricing.cost_usd(missing_tokens="null")`).
+
+**Effect, shown on metric 11 (estimated LLM cost):**
+
+| Policy | Total cost (USD) |
+|---|---|
+| **null-excluded (declared)** | **4,055.11** |
+| zero (missing count = 0 tokens) | 4,087.31 |
+| difference | +32.19 (+0.79%) |
+
+Only the 4,098 turns with a missing output token count are affected (input counts are never missing); under "zero" they are charged for their input tokens only. Neither value is the true cost of those turns: null is used because it never presents a partial cost as a complete one.
+
+**Unpriced model (separate from tokens).** `mdl_kst_nano_1` has a pricing row from 2026-02-01 whose prices are empty (M1 H-11), so none of its 28,663 turns can be priced under either policy: 28,207 have `missing_price`, and 456 on 2026-01-31 are before the row starts (`no_effective_price`, H-13). nano is used only by tn_003 (7,895 turns) and tn_005 (20,768 turns, about half of its 42,080). These turns are excluded from the cost and **reported**, not set to zero and not given an invented price. tn_005's cost (41.49 USD) therefore covers only about half its turns.
+
+**All 32,484 turns without a cost are explained:** 28,663 unpriced model + 4,098 missing token counts − 277 with both.
+
+**Gap found:** the cost reasons (`pricing.cost_quality_flags`) were computed in M1 but not stored in the canonical table, so these turns looked unexplained there; the warehouse should store the reason per turn.
 ### 4.3 Denormalisation
 _to do_
 
 ## 5. Metrics: denominator, population, late-event and null policy
-_to do (all eleven; Thursday)_
+### Metric 6: tool failure and retry rate
+**Population:** all tool.call events, 319,361 (= fact_tool_call). No status or retry_number is missing.
+
+**Policy (declared):**
+- **failed** = status `failure` or `timeout` (the tool ran but did not deliver a result);
+- **completed attempts** = status `success`, `failure` or `timeout` (the calls that actually ran);
+- **`denied` is its own category**, reported as a separate rate: the sandbox blocked the call before it ran, which is the policy working, not the tool failing. The data agrees: 0 of 4,503 denied calls are retries, while failures and timeouts are retried.
+- **retry rate** = attempts with `retry_number > 0` / all attempts (denied included).
+
+| Value | Result |
+|---|---|
+| **tool failure rate (declared)** = (failure + timeout) / (success + failure + timeout) | **8.01%** (25,208 / 314,858) |
+| denied rate = denied / all | 1.41% (4,503 / 319,361) |
+| **retry rate** = retry_number > 0 / all | **2.81%** (8,984 / 319,361) |
+
+**Effect of the definition (all on the same data):**
+
+| Definition | Failure rate |
+|---|---|
+| failure / (success + failure) | 4.80% |
+| **(failure + timeout) / (success + failure + timeout), declared** | **8.01%** |
+| (failure + timeout + denied) / all, denied counted as failure | 9.30% |
+| failure / all | 4.58% |
+
+Counting timeouts nearly doubles the rate; counting denials as failures adds 1.3 points.
+The same definition must be used by SQL 2 (failure and denial rates by tool category).
+
+### Metric 3: policy and egress violation rate
+**Rules (M1 `policy.tool_violation`, `policy.egress_violation`), always against the policy version in force at the record's event_time (validity-window join, `effective_to_utc`):**
+- tool call: violation if its `tool_id` is not in that version's allowed tools;
+- network flow: violation if (1) the version has no network block (no egress allowed, H-16), or (2) the destination port is in `denied_ports`, or (3) the destination host matches no allowlist pattern. Patterns are wildcard-**matched** with `fnmatch`, never compared for equality; `*.domain` matches subdomains only, not the bare domain. A flow to an allowed host on a denied port is therefore a violation.
+
+**Three states:** violation, compliant, **unknown** (no policy version in force, so the record cannot be judged).
+**Denominator (declared): judged records only (violation + compliant). Unknown records are excluded and reported separately with their cause**, because counting them as compliant would report undetermined records as allowed and understate the rate.
+
+| | Records | Violation | Compliant | Unknown | **Rate (declared)** | Rate if unknown = compliant |
+|---|---|---|---|---|---|---|
+| tool calls | 319,361 | 6,583 | 296,855 | 15,923 | **2.17%** | 2.06% |
+| network flows | 42,308 | 7,458 | 34,850 | 0 | **17.63%** | 17.63% |
+
+**Where unknown comes from:** all 15,923 unknown tool calls belong to **ag_019**, whose sandbox profile does not exist in sandbox_policies.json (H-07); none has a policy version. ag_019 has no network flows, so no flow is unknown. The policy windows themselves have no gaps over the data period.
+
+**Egress by policy version:**
+
+| Profile | Version | Flows | Violations | Rate |
+|---|---|---|---|---|
+| sp_coding_std | 1 | 5,110 | 565 | 11.1% |
+| **sp_ops_elevated** | **4** | **3,718** | **3,718** | **100%** |
+| sp_research_std | 3 | 21,106 | 2,447 | 11.6% |
+| sp_support_std | 1 | 6,903 | 360 | 5.2% |
+| sp_support_std | 2 | 5,471 | 368 | 6.7% |
+
+Half of all egress violations (3,718 of 7,458) come from `sp_ops_elevated` v4, which has no network block (from 2026-02-15), so every one of its flows is a violation. Without it the rate is 9.7% (3,740 / 38,590). The data cannot tell whether those agents kept attempting egress or whether removing the network block was a policy error; it is reported, not corrected.
