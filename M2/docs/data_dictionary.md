@@ -216,7 +216,23 @@ Same table, four storages, three queries, all run by DuckDB; median of 5 runs; a
 ### 4.1 Rejection reason precedence
 _to do_
 ### 4.2 Missing token counts
-_to do (metric 11)_
+**Policy: null-excluded.** A turn with a missing token count gets `cost_usd = NULL`, not 0 ("missing is not zero"; M1 `pricing.cost_usd(missing_tokens="null")`).
+
+**Effect, shown on metric 11 (estimated LLM cost):**
+
+| Policy | Total cost (USD) |
+|---|---|
+| **null-excluded (declared)** | **4,055.11** |
+| zero (missing count = 0 tokens) | 4,087.31 |
+| difference | +32.19 (+0.79%) |
+
+Only the 4,098 turns with a missing output token count are affected (input counts are never missing); under "zero" they are charged for their input tokens only. Neither value is the true cost of those turns: null is used because it never presents a partial cost as a complete one.
+
+**Unpriced model (separate from tokens).** `mdl_kst_nano_1` has a pricing row from 2026-02-01 whose prices are empty (M1 H-11), so none of its 28,663 turns can be priced under either policy: 28,207 have `missing_price`, and 456 on 2026-01-31 are before the row starts (`no_effective_price`, H-13). nano is used only by tn_003 (7,895 turns) and tn_005 (20,768 turns, about half of its 42,080). These turns are excluded from the cost and **reported**, not set to zero and not given an invented price. tn_005's cost (41.49 USD) therefore covers only about half its turns.
+
+**All 32,484 turns without a cost are explained:** 28,663 unpriced model + 4,098 missing token counts − 277 with both.
+
+**Gap found:** the cost reasons (`pricing.cost_quality_flags`) were computed in M1 but not stored in the canonical table, so these turns looked unexplained there; the warehouse should store the reason per turn.
 ### 4.3 Denormalisation
 _to do_
 
