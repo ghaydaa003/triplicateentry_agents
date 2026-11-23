@@ -203,6 +203,14 @@ Same table, four storages, three queries, all run by DuckDB; median of 5 runs; a
 - Adding tenant to the partition gave 326 small files; the per-file overhead made every query slower, including the per-tenant one it was meant to help. At this data size it does not pay off, so we partition by date only.
 - Partitioning costs space: one file 41.9 MB vs 52.3 MB in 61 files (compression works better on larger files, and every file repeats its own header and footer). The M1 file (34.1 MB) was written with stronger compression.
 - Caveat: times are from one laptop and small; compare ratios, not exact milliseconds.
+### 3.4 DuckDB over the Parquet lake
+`storage/duckdb_queries.sql`, run by `storage/duckdb_queries.run_queries()`: a view `activity` over all 61 day-folders (`hive_partitioning = true` turns `event_date=YYYY-MM-DD` folder names into a column), then three analytic queries (one week per day and type, LLM cost per tenant, tool-call violations per day in three states) and a pruning proof.
+
+**Proof of partition pruning** (`EXPLAIN ANALYZE … WHERE event_date = '2026-03-14'`): DuckDB applies the filter to the folder names (`File Filters: event_date = '2026-03-14'`), reports `Scanning Files: 1/61`, `Total Files Read: 1`, names that one file, and reads 31.4 kB of data to count the day's 19,178 rows.
+
+**Findings carried to the metrics**
+- 32,484 prompt turns have no cost (matches the M1 pipeline count). They are concentrated in tn_005: 20,991 of its 42,080 turns (50%), so a plain sum understates tn_005's spend. Metric 11 must explain and declare how they are treated.
+- Tool-call violations have three states per day (violation, compliant, unknown); unknown is ~200–330 calls a day and must be declared in metric 3's denominator.
 
 ## 4. Policies
 ### 4.1 Rejection reason precedence
