@@ -237,4 +237,29 @@ Only the 4,098 turns with a missing output token count are affected (input count
 _to do_
 
 ## 5. Metrics: denominator, population, late-event and null policy
-_to do (all eleven; Thursday)_
+### Metric 6: tool failure and retry rate
+**Population:** all tool.call events, 319,361 (= fact_tool_call). No status or retry_number is missing.
+
+**Policy (declared):**
+- **failed** = status `failure` or `timeout` (the tool ran but did not deliver a result);
+- **completed attempts** = status `success`, `failure` or `timeout` (the calls that actually ran);
+- **`denied` is its own category**, reported as a separate rate: the sandbox blocked the call before it ran, which is the policy working, not the tool failing. The data agrees: 0 of 4,503 denied calls are retries, while failures and timeouts are retried.
+- **retry rate** = attempts with `retry_number > 0` / all attempts (denied included).
+
+| Value | Result |
+|---|---|
+| **tool failure rate (declared)** = (failure + timeout) / (success + failure + timeout) | **8.01%** (25,208 / 314,858) |
+| denied rate = denied / all | 1.41% (4,503 / 319,361) |
+| **retry rate** = retry_number > 0 / all | **2.81%** (8,984 / 319,361) |
+
+**Effect of the definition (all on the same data):**
+
+| Definition | Failure rate |
+|---|---|
+| failure / (success + failure) | 4.80% |
+| **(failure + timeout) / (success + failure + timeout), declared** | **8.01%** |
+| (failure + timeout + denied) / all, denied counted as failure | 9.30% |
+| failure / all | 4.58% |
+
+Counting timeouts nearly doubles the rate; counting denials as failures adds 1.3 points.
+The same definition must be used by SQL 2 (failure and denial rates by tool category).
