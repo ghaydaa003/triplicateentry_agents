@@ -263,3 +263,30 @@ _to do_
 
 Counting timeouts nearly doubles the rate; counting denials as failures adds 1.3 points.
 The same definition must be used by SQL 2 (failure and denial rates by tool category).
+
+### Metric 3: policy and egress violation rate
+**Rules (M1 `policy.tool_violation`, `policy.egress_violation`), always against the policy version in force at the record's event_time (validity-window join, `effective_to_utc`):**
+- tool call: violation if its `tool_id` is not in that version's allowed tools;
+- network flow: violation if (1) the version has no network block (no egress allowed, H-16), or (2) the destination port is in `denied_ports`, or (3) the destination host matches no allowlist pattern. Patterns are wildcard-**matched** with `fnmatch`, never compared for equality; `*.domain` matches subdomains only, not the bare domain. A flow to an allowed host on a denied port is therefore a violation.
+
+**Three states:** violation, compliant, **unknown** (no policy version in force, so the record cannot be judged).
+**Denominator (declared): judged records only (violation + compliant). Unknown records are excluded and reported separately with their cause**, because counting them as compliant would report undetermined records as allowed and understate the rate.
+
+| | Records | Violation | Compliant | Unknown | **Rate (declared)** | Rate if unknown = compliant |
+|---|---|---|---|---|---|---|
+| tool calls | 319,361 | 6,583 | 296,855 | 15,923 | **2.17%** | 2.06% |
+| network flows | 42,308 | 7,458 | 34,850 | 0 | **17.63%** | 17.63% |
+
+**Where unknown comes from:** all 15,923 unknown tool calls belong to **ag_019**, whose sandbox profile does not exist in sandbox_policies.json (H-07); none has a policy version. ag_019 has no network flows, so no flow is unknown. The policy windows themselves have no gaps over the data period.
+
+**Egress by policy version:**
+
+| Profile | Version | Flows | Violations | Rate |
+|---|---|---|---|---|
+| sp_coding_std | 1 | 5,110 | 565 | 11.1% |
+| **sp_ops_elevated** | **4** | **3,718** | **3,718** | **100%** |
+| sp_research_std | 3 | 21,106 | 2,447 | 11.6% |
+| sp_support_std | 1 | 6,903 | 360 | 5.2% |
+| sp_support_std | 2 | 5,471 | 368 | 6.7% |
+
+Half of all egress violations (3,718 of 7,458) come from `sp_ops_elevated` v4, which has no network block (from 2026-02-15), so every one of its flows is a violation. Without it the rate is 9.7% (3,740 / 38,590). The data cannot tell whether those agents kept attempting egress or whether removing the network block was a policy error; it is reported, not corrected.
