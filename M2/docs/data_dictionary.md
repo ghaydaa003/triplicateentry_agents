@@ -158,7 +158,51 @@ _Ghaydaa and Nehad's tables; filled in from their notes._
 The M1 reject columns + `ingest_channel` (batch | stream) + `rejected_at_utc`; natural key (`source_file`, `line_number`).
 
 ## 3. Storage and catalogue
-_to do (steps 6–8): source_file_catalogue, partitioned Parquet, benchmark, file count._
+### 3.1 source_file_catalogue
+**Grain:** one row per raw file version. **Key:** (`source_file`, `content_sha256`). **Rows:** 11.
+**Built by:** `storage/catalogue.build_catalogue(RAW_DIR)`.
+
+| Column | Type | Notes |
+|---|---|---|
+| source_file | TEXT | file name |
+| source_path | TEXT | relative to M2 (`data/raw/…`), so it is the same on every machine |
+| source_format | TEXT | from the extension: csv, json, log, parquet |
+| size_bytes | BIGINT | |
+| content_sha256 | TEXT | SHA-256 of the file's bytes, read 1 MB at a time |
+| row_count | BIGINT | records, counted per format (see `row_count_rule`) |
+| row_count_rule | TEXT | how the count was made |
+| ingested_at | TIMESTAMPTZ | first time this exact file version was catalogued |
+
+**Decisions**
+- Rows are counted per format, not as raw lines: CSV records after the header with a CSV reader (a quoted line break stays one record), JSON list elements, non-empty log lines, Parquet rows from the file footer.
+- A JSON file may be a list or an envelope object: siem_alerts.json is `{generated_at, source, alerts: [...]}`, so its records are the 3,754 elements of `alerts`. The first version counted the envelope as 1 record; the cross-check against M1's read counts caught it. All 11 counts now match M1 (1,183,576 records in total).
+- Idempotent: keyed on (`source_file`, `content_sha256`) and loaded with "insert if new, otherwise leave alone", so a re-run keeps the first `ingested_at`, and a changed file gets a new row (the catalogue keeps history).
+
+### 3.2 Partitioned Parquet
+**Input:** the curated activity table (`M1/data/curated/canonical_activity.parquet`, 1,154,314 rows, 25 columns).
+**Written by:** `storage/parquet_write.write_partitioned(df, out_dir, layout)` to `data/parquet/activity_by_date/event_date=YYYY-MM-DD/`.
+**Chosen layout: partitioned by UTC event date (61 folders, 61 files).**
+
+- The partition columns are helper columns (`event_date`, and `tenant_part` for the rejected alternative), so the 25 original columns stay unchanged inside the files; reading back gives the same rows, cost total and violation count.
+- `tenant_part` = `tenant_id`, or `none` for the 1,319 SIEM alerts without a tenant (explicit, instead of pandas' `__HIVE_DEFAULT_PARTITION__`).
+- Re-running deletes the output folder first (guarded to stay inside `M2/data`), so two runs never leave two copies.
+
+### 3.3 Benchmark: CSV vs Parquet
+Same table, four storages, three queries, all run by DuckDB; median of 5 runs; all four storages return identical answers.
+
+| Storage | Files | Size (MB) | Q1 whole table (s) | Q2 one day (s) | Q3 one tenant (s) |
+|---|---|---|---|---|---|
+| CSV, 1 file | 1 | 259.2 | 0.2077 | 0.2085 | 0.1868 |
+| Parquet, 1 file | 1 | 41.9 | 0.0114 | 0.1020 | 0.0127 |
+| **Parquet by date** | **61** | **52.3** | **0.0112** | **0.0053** | **0.0136** |
+| Parquet by date + tenant | 326 | 56.4 | 0.0340 | 0.0185 | 0.0213 |
+
+**Findings**
+- Parquet is ~6× smaller than CSV (columnar storage and compression; CSV writes every value as text) and ~18× faster on a whole-table query (DuckDB reads only the 3 needed columns and parses no text).
+- Date partitioning makes a one-day query the fastest of all (0.005 s): DuckDB opens 1 of 61 folders (partition pruning). Without date folders, the single file must compute the date for every row first.
+- Adding tenant to the partition gave 326 small files; the per-file overhead made every query slower, including the per-tenant one it was meant to help. At this data size it does not pay off, so we partition by date only.
+- Partitioning costs space: one file 41.9 MB vs 52.3 MB in 61 files (compression works better on larger files, and every file repeats its own header and footer). The M1 file (34.1 MB) was written with stronger compression.
+- Caveat: times are from one laptop and small; compare ratios, not exact milliseconds.
 
 ## 4. Policies
 ### 4.1 Rejection reason precedence
