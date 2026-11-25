@@ -25,6 +25,7 @@ SQLAlchemy — the driver we already use everywhere else.
 """
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -108,6 +109,15 @@ def export_warehouse_to_parquet(engine=None, tables: Optional[list[str]] = None,
     for table in (tables or WAREHOUSE_TABLES):
         frame = pd.read_sql(f"SELECT * FROM {table}", engine)
         target = out / table
+
+        # Delete the previous export of this table first. pandas writes a
+        # partitioned dataset by ADDING part files, it does not replace the
+        # directory, and Spark reads every part file it finds - so exporting
+        # twice without this makes Spark see each row twice. The warehouse
+        # load is idempotent; this export has to be too, or running the build
+        # script a second time silently doubles every analysis.
+        shutil.rmtree(target, ignore_errors=True)
+
         if "date_key" in frame.columns and frame["date_key"].notna().any():
             frame.to_parquet(target, partition_cols=["date_key"], index=False)
         else:
