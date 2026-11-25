@@ -80,3 +80,10 @@ def build_catalogue(raw_dir, ingested_at=None) -> pd.DataFrame:
     cat = pd.DataFrame(rows, columns=CATALOGUE_COLUMNS)
     assert cat["source_file"].is_unique, "catalogue: a file name appears twice"
     return cat
+
+
+if __name__ == "__main__":
+    from kestrel.common import RAW_DIR
+
+    pd.set_option("display.width", 200)
+    print(build_catalogue(RAW_DIR).drop(columns=["row_count_rule"]).to_string(index=False))

@@ -89,3 +89,12 @@ def _same(a, b) -> bool:
     """True if two query results match (costs compared to the cent)."""
     norm = lambda res: [[(r[0], r[1], round(r[2] or 0, 2)) for r in q] for q in res]
     return norm(a) == norm(b)
+
+
+
+if __name__ == "__main__":
+    from kestrel.common import M1_CURATED_DIR, M2_DIR
+
+    pd.set_option("display.width", 250)
+    activity = pd.read_parquet(M1_CURATED_DIR / "canonical_activity.parquet")
+    print(run_benchmark(activity, M2_DIR / "data" / "benchmark").to_string(index=False))

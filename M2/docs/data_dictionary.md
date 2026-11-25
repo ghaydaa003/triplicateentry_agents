@@ -120,7 +120,7 @@ Types are PostgreSQL types. "Source" says where each column comes from.
 - Over the data period (2026-01-30 → 2026-04-01) every profile has a version in force, with no gaps. Activity without an effective policy therefore comes from agents whose profile is missing from the file (ag_019, H-07), not from gaps in the windows.
 
 ### 1.5 dim_date and dim_time
-**dim_date.** Grain: one row per calendar day (UTC). Key: `date_key` INTEGER = YYYYMMDD. Rows: 120 (2026-01-01 → 2026-04-30). Built by `load_dims.build_dim_date(earliest, latest)`; no calendar file exists.
+**dim_date.** Grain: one row per calendar day (UTC). Key: `date_key` INTEGER = YYYYMMDD. Rows: 120 (2026-01-01 → 2026-04-30). Built by `load_dims.build_dim_date(earliest, latest)`, with the range measured by `load_dims.event_time_range()` (batch canonical table + stream file) and loaded by `load_dimensions()`; no calendar file exists.
 
 | Column | Type | Notes |
 |---|---|---|
@@ -152,10 +152,165 @@ Types are PostgreSQL types. "Source" says where each column comes from.
 - UTC, not local time: tenants run in three regions (eu-west-1, us-east-1, me-south-1), so a single local hour is not defined.
 
 ## 2. Facts
-_Ghaydaa and Nehad's tables; filled in from their notes._
+Owners: fact_session, fact_prompt_turn, fact_tool_call, fact_rejected_record: Ghaydaa (`warehouse/load_facts.py`); stream_curated_event: Mariam Nehad (Kafka consumer). Column lists below are generated from the PostgreSQL catalogue (`information_schema`), so they match the database exactly; the reason behind each column is in the comments of `warehouse/ddl.sql`. Every fact keeps `source_file` / `source_format` / `source_line` (or `line_number`) pointing back to the raw record.
+### fact_session
+**Grain:** one row per session (`session_id`); its start and terminal events are folded into this row. **Rows (this load):** 100,000.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| session_id | text | no | PRIMARY KEY |
+| tenant_id | text | no |  |
+| agent_id | text | no |  |
+| release_version | text | no |  |
+| agent_sk | bigint | yes | FOREIGN KEY |
+| sandbox_profile_id | text | yes | FOREIGN KEY |
+| policy_version_applied | integer | yes | FOREIGN KEY |
+| task_id | text | yes |  |
+| task_category | text | yes |  |
+| expected_tool_categories | text | yes |  |
+| start_time_utc | timestamp with time zone | no |  |
+| end_time_utc | timestamp with time zone | yes |  |
+| duration_s | double precision | yes |  |
+| terminal_event_type | text | yes |  |
+| is_terminal | boolean | no |  |
+| is_trace_complete | boolean | no |  |
+| turn_count | integer | no |  |
+| tool_call_count | integer | no |  |
+| quality_flags | text | yes |  |
+| risk_indicators | text | yes |  |
+| ingest_time_utc | timestamp with time zone | yes |  |
+| source_file | text | no |  |
+| source_format | text | no |  |
+| date_key | integer | yes | FOREIGN KEY |
+| time_key | integer | yes | FOREIGN KEY |
+
+### fact_prompt_turn
+**Grain:** one row per accepted `llm.turn` (`event_id`). **Rows (this load):** 407,462.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| event_id | text | no | PRIMARY KEY |
+| session_id | text | no | FOREIGN KEY |
+| tenant_id | text | no | FOREIGN KEY |
+| agent_id | text | no |  |
+| release_version | text | no |  |
+| agent_sk | integer | yes | FOREIGN KEY |
+| sandbox_profile_id | text | yes | FOREIGN KEY |
+| policy_version_applied | integer | yes | FOREIGN KEY |
+| event_time_utc | timestamp with time zone | no |  |
+| ingest_time_utc | timestamp with time zone | yes |  |
+| lateness_s | double precision | yes |  |
+| turn_index | integer | yes |  |
+| model_id | text | yes |  |
+| content_source | text | yes |  |
+| finish_reason | text | yes |  |
+| latency_ms | integer | yes |  |
+| tokens_in | integer | yes |  |
+| tokens_out | integer | yes |  |
+| cost_usd | numeric | yes |  |
+| injection_indicators | text | yes |  |
+| is_goal_drift | boolean | yes |  |
+| risk_indicators | text | yes |  |
+| quality_flags | text | yes |  |
+| status | text | no |  |
+| source_file | text | no |  |
+| source_format | text | no |  |
+| source_line | bigint | no |  |
+| date_key | integer | yes | FOREIGN KEY |
+| time_key | integer | yes | FOREIGN KEY |
+| cost_flag | text | yes |  |
+
+### fact_tool_call
+**Grain:** one row per accepted `tool.call` (`event_id`). **Rows (this load):** 319,361.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| event_id | text | no | PRIMARY KEY |
+| session_id | text | no | FOREIGN KEY |
+| tenant_id | text | no | FOREIGN KEY |
+| agent_id | text | no |  |
+| release_version | text | no |  |
+| agent_sk | integer | yes | FOREIGN KEY |
+| sandbox_profile_id | text | yes | FOREIGN KEY |
+| policy_version_applied | integer | yes | FOREIGN KEY |
+| event_time_utc | timestamp with time zone | no |  |
+| finished_at_utc | timestamp with time zone | yes |  |
+| ingest_time_utc | timestamp with time zone | yes |  |
+| lateness_s | double precision | yes |  |
+| tool_id | text | no | FOREIGN KEY |
+| tool_version | text | yes | FOREIGN KEY |
+| status | text | no |  |
+| error_class | text | yes |  |
+| retry_number | integer | yes |  |
+| target_resource | text | yes |  |
+| bytes_out | bigint | yes |  |
+| latency_ms | integer | yes |  |
+| is_policy_violation | boolean | yes |  |
+| risk_indicators | text | yes |  |
+| quality_flags | text | yes |  |
+| source_file | text | no |  |
+| source_format | text | no |  |
+| source_line | bigint | no |  |
+| date_key | integer | yes | FOREIGN KEY |
+| time_key | integer | yes | FOREIGN KEY |
 
 ### fact_rejected_record
-The M1 reject columns + `ingest_channel` (batch | stream) + `rejected_at_utc`; natural key (`source_file`, `line_number`).
+**Grain:** one row per refused record, natural key (`source_file`, `line_number`), exactly one reason. **Rows (this load):** 13,591.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| source_file | text | no | PRIMARY KEY |
+| source_format | text | no |  |
+| line_number | bigint | no | PRIMARY KEY |
+| record_key | text | yes |  |
+| reason | text | no |  |
+| detail | text | yes |  |
+| raw_payload | text | no |  |
+| ingest_channel | text | no |  |
+| rejected_at_utc | timestamp with time zone | no |  |
+
+### stream_curated_event
+**Grain:** one row per accepted stream message (`event_id`); loaded by the Kafka consumer (Mariam Nehad). **Rows (this load):** 0.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| event_id | text | no | PRIMARY KEY |
+| session_id | text | no |  |
+| tenant_id | text | no |  |
+| agent_id | text | no |  |
+| release_version | text | no |  |
+| sandbox_instance_id | text | yes |  |
+| event_type | text | no |  |
+| status | text | yes |  |
+| sequence_number | integer | no |  |
+| latency_ms | bigint | yes |  |
+| turn_index | integer | yes |  |
+| model_id | text | yes |  |
+| content_source | text | yes |  |
+| finish_reason | text | yes |  |
+| injection_indicators | text | yes |  |
+| input_tokens | bigint | yes |  |
+| output_tokens | bigint | yes |  |
+| tool_id | text | yes |  |
+| tool_version | text | yes |  |
+| retry_number | integer | yes |  |
+| error_class | text | yes |  |
+| target_resource | text | yes |  |
+| bytes_out | bigint | yes |  |
+| task_id | text | yes |  |
+| task_category | text | yes |  |
+| expected_tool_categories | text | yes |  |
+| event_time_utc | timestamp with time zone | no |  |
+| ingest_time_utc | timestamp with time zone | no |  |
+| finished_at_utc | timestamp with time zone | yes |  |
+| lateness_s | double precision | no |  |
+| quality_flags | text | yes |  |
+| source_file | text | no | UNIQUE |
+| source_line | bigint | no | UNIQUE |
+| kafka_partition | integer | yes |  |
+| kafka_offset | bigint | yes |  |
+
+`fact_rejected_record` columns are the M1 reject columns plus `ingest_channel` (batch | stream) and `rejected_at_utc`; `rejected_at_utc` changes every run and is excluded from the run-twice checksum.
 
 ## 3. Storage and catalogue
 ### 3.1 source_file_catalogue
@@ -177,6 +332,7 @@ The M1 reject columns + `ingest_channel` (batch | stream) + `rejected_at_utc`; n
 - Rows are counted per format, not as raw lines: CSV records after the header with a CSV reader (a quoted line break stays one record), JSON list elements, non-empty log lines, Parquet rows from the file footer.
 - A JSON file may be a list or an envelope object: siem_alerts.json is `{generated_at, source, alerts: [...]}`, so its records are the 3,754 elements of `alerts`. The first version counted the envelope as 1 record; the cross-check against M1's read counts caught it. All 11 counts now match M1 (1,183,576 records in total).
 - Idempotent: keyed on (`source_file`, `content_sha256`) and loaded with "insert if new, otherwise leave alone", so a re-run keeps the first `ingested_at`, and a changed file gets a new row (the catalogue keeps history).
+- Loaded by `load_dimensions()` with `ON CONFLICT (source_file, content_sha256) DO NOTHING`: verified across runs minutes apart, `ingested_at` keeps the first run's time.
 
 ### 3.2 Partitioned Parquet
 **Input:** the curated activity table (`M1/data/curated/canonical_activity.parquet`, 1,154,314 rows, 25 columns).
@@ -214,7 +370,18 @@ Same table, four storages, three queries, all run by DuckDB; median of 5 runs; a
 
 ## 4. Policies
 ### 4.1 Rejection reason precedence
-_to do_
+A refused record carries exactly one reason; when several apply, `common.pick_reason` keeps the first in this order:
+`DUPLICATE_EVENT_ID → UNKNOWN_AGENT_ID → UNKNOWN_TENANT_ID → MALFORMED_TIMESTAMP → ORPHAN_EVENT → INVALID_EVENT_TYPE → MISSING_REQUIRED_FIELD → INVALID_NUMERIC_RANGE → LATE_BEYOND_WATERMARK → UNPARSEABLE_RECORD → SCHEMA_VIOLATION`.
+
+It is the order the Dataset Description lists, and the one M1 used, so batch, stream and both milestones count the same way. The principle is **specificity and actionability, not severity**: the earlier a reason, the more it says about why the record failed and who fixes it.
+- A duplicate is reported first: we were never going to store a second copy, and its count is how deduplication under at-least-once delivery is checked.
+- Unknown agent / tenant come next: a reference-data gap (a different fix, by a different person), not a broken record.
+- A malformed timestamp outranks field defects, because every later decision (policy in force, day, lateness) depends on it; an orphan event belongs to nothing.
+- Then record defects, coarse to fine: unknown event type, missing field, impossible value.
+- Late-beyond-watermark is our policy, not the record's defect, so it must never hide a real defect.
+- Unparseable and schema violation are the catch-alls, used only when nothing more specific applies.
+
+**Consequence for reading the counts:** a reason's count means "records whose *first* applicable reason was this", not "records that failed this check"; the other reasons are kept in `detail`. Full table: `docs/warehouse_design_notes.md` §1.
 ### 4.2 Missing token counts
 **Policy: null-excluded.** A turn with a missing token count gets `cost_usd = NULL`, not 0 ("missing is not zero"; M1 `pricing.cost_usd(missing_tokens="null")`).
 
@@ -234,9 +401,54 @@ Only the 4,098 turns with a missing output token count are affected (input count
 
 **Gap found:** the cost reasons (`pricing.cost_quality_flags`) were computed in M1 but not stored in the canonical table, so these turns looked unexplained there; the warehouse should store the reason per turn.
 ### 4.3 Denormalisation
-_to do_
+Columns copied into facts although a join could supply them, each with its reason (full table: `docs/warehouse_design_notes.md` §2):
+
+| Column | In | Why copied |
+|---|---|---|
+| `agent_id`, `release_version` | all facts | dim_agent's natural key; keeps agent identity on rows whose `agent_sk` could not be resolved, and makes a fact readable on its own |
+| `sandbox_profile_id` | all facts | load-bearing: the policy foreign key is (`sandbox_profile_id`, `policy_version_applied`); without it on the fact the database could not enforce that key |
+| `tenant_id` | all facts | the most common filter in the project, and a property of the event itself; also survives a null `agent_sk` |
+| `tool_id`, `tool_version` | fact_tool_call | the fact's own value from the source record, pointing at dim_tool |
+| `model_id` | fact_prompt_turn | **not** a copy of `dim_agent.model_id`: it is the model used for that turn (from the raw record), while dim_agent holds the agent's configured default. When they differ the fact is authoritative; never join on it as if they were the same |
+| `task_category`, `expected_tool_categories` | fact_session | degenerate dimension: 100,000 task_ids, one per session, so a dim_task would be 1:1 with the fact |
+| `quality_flags`, `risk_indicators`, `cost_flag` | facts | keep the cleaning decisions (and why a cost is null) on the row |
+
+`date_key` / `time_key` are conformed keys computed from `event_time_utc`, not copies. **Why the copies cannot go stale:** facts are rebuilt wholesale from an immutable snapshot (M1 canonical table + raw files) by `load_all()`, so any upstream change means a rebuild that rewrites every copied column; this would not be safe in a warehouse fed by live updates.
 
 ## 5. Metrics: denominator, population, late-event and null policy
+Every metric's denominator, population, late-event and null policy. Values and full policy texts are generated with the code: `docs/metrics.md` (metrics 1, 2, 5, 7, 8a, 9, `spark/metrics.py`, Ghaydaa) and the `metrics_hesham` table (3, 6, 11, `spark/metrics_hesham.py`); 4, 8b, 10 are Mariam Nehad's.
+
+| # | Metric | Denominator / population | Late events | Nulls |
+|---|---|---|---|---|
+| 1 | Session volume, success, error | 97,952 terminal sessions (session.end or session.error); the 2,048 non-terminal excluded, not failures | late rows accepted and counted | non-terminal sessions removed by the filter |
+| 2 | p50 / p95 duration | 97,952 terminal sessions with a derived duration; `percentile_approx`, accuracy 10,000 (relative error 0.01%) | lateness moves ingest_time, not event_time, so durations are unaffected | no duration → excluded |
+| 3 | Policy / egress violation | **judged** tool calls / flows; unknown (no policy in force: all ag_019) excluded and reported | late rows included | NULL = unknown, never false |
+| 4 | Sandbox denial rate, escalation attempts | _from Mariam Nehad_ | | |
+| 5 | Goal drift / injection indicator | sessions with expected categories and ≥ 1 tool call (99,935); all turns (407,462) | late rows counted | no expected set → outside population; NULL indicator = none |
+| 6 | Tool failure / retry | calls that ran (success + failure + timeout); retries over all calls; denied is its own category | late rows included | none missing |
+| 7 | Blast radius / time to first violation | 9,265 rogue sessions; 1,437 with an indicator turn and a later violation | event_time throughout | only TRUE violations start the clock; egress pending fact_network_flow |
+| 8a | Trace completeness | 97,952 terminal sessions | a late row fills its own sequence slot | is_trace_complete never null |
+| 8b | Correlation coverage | _from Mariam Nehad_ | | |
+| 9 | Rejected / late | rejected / received per source; late over accepted event rows (726,823) | late = ingest − event > 10 s; kept and flagged in batch, rejected beyond the 60 s watermark in the stream | every reject has exactly one reason |
+| 10 | Detection precision / recall | _from Mariam Nehad_ (incident_labels.csv used once, never as a feature) | | |
+| 11 | Estimated LLM cost | all 407,462 turns; known cost over 374,978 priced turns | late rows included | null-excluded (declared); effect of zero shown; unpriced model reported |
+
+### Metric 11: estimated LLM cost
+(tokens_in / 1000 × input price) + (tokens_out / 1000 × output price), price joined on `model_id` with event_time in [effective_from, effective_to); USD to 6 decimals. Policies: §4.2.
+
+| Value | Result |
+|---|---|
+| **known cost (null policy, declared)** | **4,055.11498 USD** over 374,978 priced turns of 407,462 |
+| turns without a cost | 32,484 (28,663 unpriced model, 4,098 missing tokens, 277 both) |
+| cost under the zero policy (effect only) | 4,087.309522 USD |
+| zero minus null | +32.194542 USD (+0.79%) |
+
+The two unpriced-model agents are **ag_008 (tn_003) and ag_031 (tn_005)**: every turn of both runs on mdl_kst_nano_1, so both are 100% unpriced (DF 3), while tn_005's other agent is fully priced.
+
+### Spark against the M1 evidence
+Metrics 3, 6 and 11 were first measured on the M1 data (the sections above), then recomputed in Spark from the warehouse. All values agree: 3a 2.17%, 6a 8.01%, 6b 1.41%, 6c 2.81%, 11a 4,055.11498 USD. The only digit-level difference is 11d (4,087.309522 vs 4,087.30957 in pandas): the warehouse stores each turn's cost rounded to 6 decimals (`NUMERIC(18,6)`), and Spark sums those rounded values. Metric 3b (egress) is pending fact_network_flow; the M1 data gives 7,458 / 42,308 = 17.63%.
+
+SQL 1 uses metric 2's population: over the same filter its overall p95 is 39.544 s approximate and 39.56 s exact (97,952 sessions), the same as metric 2, so SQL 1 and DF 2 agree.
 ### Metric 6: tool failure and retry rate
 **Population:** all tool.call events, 319,361 (= fact_tool_call). No status or retry_number is missing.
 
@@ -290,3 +502,81 @@ The same definition must be used by SQL 2 (failure and denial rates by tool cate
 | sp_support_std | 2 | 5,471 | 368 | 6.7% |
 
 Half of all egress violations (3,718 of 7,458) come from `sp_ops_elevated` v4, which has no network block (from 2026-02-15), so every one of its flows is a violation. Without it the rate is 9.7% (3,740 / 38,590). The data cannot tell whether those agents kept attempting egress or whether removing the network block was a policy error; it is reported, not corrected.
+
+## 6. Spark result tables (Mariam Hesham)
+Written by `kestrel/spark/analyses_hesham.run_hesham()` and `kestrel/spark/metrics_hesham.main()` through `session.save_result` (pandas + SQLAlchemy, `if_exists="replace"`, so a re-run replaces the table instead of appending). Spark reads the warehouse from its Parquet export (`session.read_table`), not over JDBC.
+### df3_token_cost_turn_distribution
+**Grain:** DF 3, one row per (tenant, agent, release_version). **Rows (this load):** 21.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| tenant_id | text | yes |  |
+| tenant_name | text | yes |  |
+| plan_tier | text | yes |  |
+| agent_id | text | yes |  |
+| release_version | text | yes |  |
+| agent_name | text | yes |  |
+| agent_type | text | yes |  |
+| models | text | yes |  |
+| sessions | bigint | yes |  |
+| turns | bigint | yes |  |
+| turns_per_session_avg | double precision | yes |  |
+| turns_per_session_p50 | bigint | yes |  |
+| turns_per_session_p95 | bigint | yes |  |
+| tokens_in_total | bigint | yes |  |
+| tokens_out_total | double precision | yes |  |
+| tokens_in_p50 | bigint | yes |  |
+| tokens_in_p95 | bigint | yes |  |
+| tokens_out_p50 | double precision | yes |  |
+| tokens_out_p95 | double precision | yes |  |
+| cost_usd_known | double precision | yes |  |
+| priced_turns | bigint | yes |  |
+| cost_per_priced_turn | double precision | yes |  |
+| unpriced_model_turns | bigint | yes |  |
+| missing_token_turns | bigint | yes |  |
+| unpriced_share | double precision | yes |  |
+
+### sql1_top_agents_p95_duration
+**Grain:** SQL 1, the five agents with the highest p95 session duration (>= 500 terminal sessions). **Rows (this load):** 5.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| rank | integer | yes |  |
+| agent_id | text | yes |  |
+| agent_name | text | yes |  |
+| agent_type | text | yes |  |
+| tenant_id | text | yes |  |
+| versions | bigint | yes |  |
+| sessions | bigint | yes |  |
+| p50_duration_s | double precision | yes |  |
+| p95_duration_s | double precision | yes |  |
+| mean_duration_s | double precision | yes |  |
+| p95_over_p50 | double precision | yes |  |
+
+### sql3_wow_violation_increase
+**Grain:** SQL 3, one row per agent version: its largest week-over-week violation-rate increase. **Rows (this load):** 19.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| rank | integer | yes |  |
+| agent_id | text | yes |  |
+| release_version | text | yes |  |
+| prev_week | text | yes |  |
+| week | text | yes |  |
+| prev_judged | bigint | yes |  |
+| prev_violation_rate | double precision | yes |  |
+| judged | bigint | yes |  |
+| violations | bigint | yes |  |
+| violation_rate | double precision | yes |  |
+| increase_pp | double precision | yes |  |
+
+### metrics_hesham
+**Grain:** metrics 3, 6 and 11, one row per value, with its policy text. **Rows (this load):** 12.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| metric | text | yes |  |
+| value | double precision | yes |  |
+| numerator | double precision | yes |  |
+| denominator | double precision | yes |  |
+| policy | text | yes |  |
