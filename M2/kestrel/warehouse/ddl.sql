@@ -286,6 +286,11 @@ CREATE TABLE IF NOT EXISTS fact_prompt_turn (
     tokens_in               INTEGER,
     tokens_out              INTEGER,                   -- null on 4,098 rows: declare the policy
     cost_usd                NUMERIC(18, 6),            -- null on 32,484 rows, USD to 6 dp
+    -- WHY the cost is null, from pricing.cost_quality_flags. M1 computed these
+    -- reasons and then dropped them, which left "could not be priced"
+    -- indistinguishable from "cost nothing". Values, pipe-separated:
+    -- no_effective_price | missing_price | missing_tokens.
+    cost_flag               TEXT,
     injection_indicators    TEXT,                      -- [raw] pipe-separated, "" when none
     is_goal_drift           BOOLEAN,                   -- derived, not sourced
     risk_indicators         TEXT,
@@ -420,9 +425,28 @@ CREATE TABLE IF NOT EXISTS fact_rejected_record (
 -- =========================================================================
 -- PROVENANCE
 -- =========================================================================
--- TODO Hesham: source_file_catalogue
---   source_file, source_path, source_format, size_bytes, content_sha256,
---   row_count, ingested_at
+-- One row per source file we read, so the warehouse can prove what it was
+-- built from. Owner of the loader: Mariam Hesham.
+--
+-- Keyed on (source_file, content_sha256), not the path alone: if a file is
+-- re-issued with different bytes that is a NEW row, not an overwrite. The old
+-- row stays, so a number computed last week can still be traced to the bytes
+-- it came from.
+CREATE TABLE IF NOT EXISTS source_file_catalogue (
+    source_file    TEXT        NOT NULL,
+    content_sha256 TEXT        NOT NULL,
+    source_path    TEXT        NOT NULL,
+    source_format  TEXT        NOT NULL,
+    size_bytes     BIGINT      NOT NULL,
+    row_count      BIGINT,
+    row_count_rule TEXT,                       -- how rows were counted for this format
+    ingested_at    TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (source_file, content_sha256),
+    CONSTRAINT ck_catalogue_size CHECK (size_bytes >= 0),
+    CONSTRAINT ck_catalogue_rows CHECK (row_count IS NULL OR row_count >= 0),
+    CONSTRAINT ck_catalogue_sha CHECK (content_sha256 ~ '^[0-9a-f]{64}$')
+);
+CREATE INDEX IF NOT EXISTS ix_catalogue_file ON source_file_catalogue (source_file);
 
 
 
@@ -526,6 +550,7 @@ ALTER TABLE fact_prompt_turn ADD COLUMN IF NOT EXISTS date_key INTEGER;
 ALTER TABLE fact_prompt_turn ADD COLUMN IF NOT EXISTS time_key INTEGER;
 ALTER TABLE fact_tool_call   ADD COLUMN IF NOT EXISTS date_key INTEGER;
 ALTER TABLE fact_tool_call   ADD COLUMN IF NOT EXISTS time_key INTEGER;
+ALTER TABLE fact_prompt_turn ADD COLUMN IF NOT EXISTS cost_flag TEXT;
 
 DO $$
 DECLARE

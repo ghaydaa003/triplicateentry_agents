@@ -11,3 +11,9 @@ data/interim/*
 !data/interim/.gitkeep
 *.zip
 .DS_Store
+
+# generated outputs - rebuilt by the pipeline, never committed
+data/curated/*.parquet
+data/parquet/
+data/csv/
+data/benchmark/

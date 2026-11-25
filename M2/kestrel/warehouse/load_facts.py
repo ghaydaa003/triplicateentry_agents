@@ -38,7 +38,7 @@ __all__ = [
     "ACT_PREFIX", "read_canonical", "read_raw_activity", "read_agents",
     "build_fact_session", "build_fact_prompt_turn", "build_fact_tool_call",
     "build_fact_rejected_record", "add_calendar_keys", "make_engine",
-    "upsert", "FACT_KEYS",
+    "upsert", "load_all", "read_pricing", "FACT_KEYS",
 ]
 
 ACT_PREFIX = "act:"
@@ -98,6 +98,14 @@ def read_agents(path: Optional[Path] = None) -> pd.DataFrame:
     agents["release_version"] = (agents["release_version"].str.strip()
                                  .str.replace(r"^[vV]", "", regex=True))
     return agents[["agent_id", "release_version", "sandbox_profile_id"]].drop_duplicates()
+
+
+def read_pricing(path: Optional[Path] = None) -> pd.DataFrame:
+    """model_pricing.csv via the M1 loader, which already resolves each price's
+    effective-window end (H-12) and flags the empty price rows (H-11)."""
+    from kestrel import reference
+    prices, _ = reference.load_model_pricing(path or (RAW_DIR / "model_pricing.csv"))
+    return prices
 
 
 def _event_id(activity_id: pd.Series) -> pd.Series:
@@ -230,8 +238,14 @@ def build_fact_session(canonical: pd.DataFrame,
 # fact_prompt_turn
 # ---------------------------------------------------------------------------
 def build_fact_prompt_turn(canonical: pd.DataFrame, raw: pd.DataFrame,
-                           agents: Optional[pd.DataFrame] = None) -> pd.DataFrame:
-    """One row per llm.turn. 407,462 rows."""
+                           agents: Optional[pd.DataFrame] = None,
+                           pricing: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """One row per llm.turn. 407,462 rows.
+
+    cost_flag records WHY cost_usd is null, from pricing.cost_quality_flags.
+    Without it, "we could not price this turn" and "this turn cost nothing"
+    look the same in the warehouse, and metric 11 has to tell them apart.
+    """
     turns = canonical[canonical["activity_type"] == "prompt_turn"].copy()
     turns["event_id"] = _event_id(turns["activity_id"])
 
@@ -251,7 +265,15 @@ def build_fact_prompt_turn(canonical: pd.DataFrame, raw: pd.DataFrame,
             "tokens_out", "cost_usd", "injection_indicators", "is_goal_drift",
             "risk_indicators", "quality_flags", "status", "source_file",
             "source_format", "source_line"]
-    out = add_calendar_keys(out[keep], "event_time_utc")
+    out = out[keep]
+    if pricing is not None:
+        from kestrel.pricing import cost_quality_flags
+        out["cost_flag"] = cost_quality_flags(
+            out, pricing, time_col="event_time_utc", model_col="model_id",
+            in_col="tokens_in", out_col="tokens_out")
+    else:
+        out["cost_flag"] = pd.NA
+    out = add_calendar_keys(out, "event_time_utc")
     if agents is not None:
         out = _with_profile(out, agents)
     _assert_grain(out, "event_id", "fact_prompt_turn")
@@ -360,4 +382,72 @@ def upsert(engine, table: str, df: pd.DataFrame,
             batch = frame.iloc[start:start + chunk].to_dict("records")
             conn.execute(statement, batch)
             written += len(batch)
+    return written
+
+
+# ---------------------------------------------------------------------------
+# the one command that loads every fact
+# ---------------------------------------------------------------------------
+REQUIRED_DIMENSIONS = ["dim_tenant", "dim_agent", "dim_tool",
+                       "dim_policy", "dim_date", "dim_time"]
+
+
+def load_all(engine=None, *, raw_dir: Optional[Path] = None,
+             include_rejects: bool = True) -> dict[str, int]:
+    """Build every fact from the M1 canonical table and load it. Idempotent.
+
+        from kestrel.warehouse.load_dims import load_dimensions
+        from kestrel.warehouse.load_facts import load_all
+        load_dimensions()
+        load_all()
+
+    load_dimensions() must run FIRST. Every fact carries foreign keys into the
+    six dimensions, so a fact cannot be inserted before the dimension row it
+    points at exists. This checks for that and says so plainly, instead of
+    letting Postgres raise a foreign-key error that reads like a bug in the
+    loader.
+
+    Returns {table: rows written}.
+    """
+    from sqlalchemy import text
+
+    engine = engine or make_engine()
+    raw_path = Path(raw_dir) if raw_dir else RAW_DIR
+
+    empty = []
+    with engine.connect() as conn:
+        for table in REQUIRED_DIMENSIONS:
+            try:
+                if conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 0:
+                    empty.append(table)
+            except Exception:                      # noqa: BLE001
+                empty.append(f"{table} (does not exist)")
+    if empty:
+        raise RuntimeError(
+            "dimensions not loaded: " + ", ".join(empty)
+            + ". Run kestrel.warehouse.load_dims.load_dimensions() first, and "
+              "apply ddl.sql if a table is missing.")
+
+    canonical = read_canonical()
+    raw = read_raw_activity(raw_path / "agent_activity.parquet")
+    agents = read_agents(raw_path / "agents.csv")
+    pricing = read_pricing(raw_path / "model_pricing.csv")
+
+    frames = {
+        "fact_session": build_fact_session(canonical, raw, agents),
+        "fact_prompt_turn": build_fact_prompt_turn(canonical, raw, agents, pricing),
+        "fact_tool_call": build_fact_tool_call(canonical, raw, agents),
+    }
+    if include_rejects:
+        rejects = M1_CURATED_DIR / "rejects.parquet"
+        if rejects.exists():
+            frames["fact_rejected_record"] = build_fact_rejected_record(
+                pd.read_parquet(rejects))
+
+    # fact_session first: the other two carry a foreign key to it
+    written = {}
+    for table in ["fact_session", "fact_prompt_turn", "fact_tool_call",
+                  "fact_rejected_record"]:
+        if table in frames:
+            written[table] = upsert(engine, table, frames[table])
     return written
