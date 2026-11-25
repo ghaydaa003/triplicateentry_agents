@@ -167,6 +167,8 @@ DIM_KEYS = {
     "dim_tool": ["tool_id", "tool_version"],
     "dim_agent": ["agent_sk"],
     "dim_policy": ["sandbox_profile_id", "policy_version"],
+    "dim_date": ["date_key"],
+    "dim_time": ["time_key"],
 }
 
 
@@ -186,6 +188,42 @@ def replace_bridge(engine, table: str, df: pd.DataFrame) -> int:
             conn.execute(insert, rows)
     return len(rows)
 
+def event_time_range(raw_dir) -> tuple:
+    """Earliest and latest event time across the batch data (the committed M1
+    canonical table) and the stream file, so dim_date covers every fact date.
+    Stream records that are not JSON objects, or whose event_time is not text,
+    are skipped here (the stream consumer rejects them)."""
+    import json
+    from kestrel.common import M1_CURATED_DIR
+
+    batch = pd.read_parquet(M1_CURATED_DIR / "canonical_activity.parquet",
+                            columns=["event_time_utc"])["event_time_utc"]
+    with open(Path(raw_dir) / "stream_events.json", encoding="utf-8") as f:
+        items = json.load(f)
+    texts = [x.get("event_time") for x in items
+             if isinstance(x, dict) and isinstance(x.get("event_time"), str)]
+    stream = pd.to_datetime(pd.Series(texts, dtype="string"), utc=True,
+                            errors="coerce", format="ISO8601")
+    times = pd.concat([batch, stream]).dropna()
+    return times.min(), times.max()
+
+
+def load_catalogue(engine, raw_dir) -> int:
+    """Insert the source-file catalogue, keeping rows that already exist
+    (ON CONFLICT DO NOTHING): a re-run keeps the first ingested_at, and a file
+    re-issued with different bytes gets a new row. Returns the files catalogued."""
+    from sqlalchemy import text
+    from kestrel.storage.catalogue import CATALOGUE_COLUMNS, build_catalogue
+
+    cat = build_catalogue(raw_dir)
+    insert = text(
+        f"INSERT INTO source_file_catalogue ({', '.join(CATALOGUE_COLUMNS)}) "
+        f"VALUES ({', '.join(':' + c for c in CATALOGUE_COLUMNS)}) "
+        "ON CONFLICT (source_file, content_sha256) DO NOTHING")
+    rows = cat.astype(object).where(pd.notna(cat), None).to_dict("records")
+    with engine.begin() as conn:
+        conn.execute(insert, rows)
+    return len(rows)
 
 def load_dimensions(engine=None, raw_dir=None) -> dict:
     """Build the dimensions from the raw files and load them into PostgreSQL.
@@ -220,4 +258,8 @@ def load_dimensions(engine=None, raw_dir=None) -> dict:
     written = {name: upsert(engine, name, df, DIM_KEYS[name]) for name, df in tables}
     for bridge in ("policy_tool_allow", "policy_egress_allow"):
         written[bridge] = replace_bridge(engine, bridge, policies[bridge])
+        earliest, latest = event_time_range(raw)
+    written["dim_date"] = upsert(engine, "dim_date", build_dim_date(earliest, latest), DIM_KEYS["dim_date"])
+    written["dim_time"] = upsert(engine, "dim_time", build_dim_time(), DIM_KEYS["dim_time"])
+    written["source_file_catalogue"] = load_catalogue(engine, raw)
     return written
