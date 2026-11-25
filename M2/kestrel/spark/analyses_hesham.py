@@ -77,3 +77,60 @@ def token_cost_turn_distribution(spark: SparkSession) -> DataFrame:
         )
         .orderBy(*GROUP)
     )
+
+
+
+# SQL 1: p95 needs at least 25 sessions beyond it to be stable: 25 / 0.05 = 500.
+MIN_SESSIONS_SQL1 = 500
+
+SQL1 = """
+WITH per_agent AS (
+    SELECT agent_id, tenant_id,
+           count(*)                                      AS sessions,
+           count(DISTINCT release_version)               AS versions,
+           percentile_approx(duration_s, 0.5, {acc})     AS p50_duration_s,
+           percentile_approx(duration_s, 0.95, {acc})    AS p95_duration_s,
+           round(avg(duration_s), 3)                     AS mean_duration_s
+    FROM fact_session
+    WHERE is_terminal AND duration_s IS NOT NULL
+    GROUP BY agent_id, tenant_id
+    HAVING count(*) >= {min_sessions}
+),
+agents AS (
+    SELECT agent_id, max(agent_name) AS agent_name, max(agent_type) AS agent_type
+    FROM dim_agent
+    GROUP BY agent_id
+),
+ranked AS (
+    SELECT p.*, a.agent_name, a.agent_type,
+           ROW_NUMBER() OVER (ORDER BY p.p95_duration_s DESC, p.sessions DESC, p.agent_id) AS rank
+    FROM per_agent p
+    LEFT JOIN agents a ON a.agent_id = p.agent_id
+)
+SELECT rank, agent_id, agent_name, agent_type, tenant_id, versions, sessions,
+       round(p50_duration_s, 3) AS p50_duration_s,
+       round(p95_duration_s, 3) AS p95_duration_s,
+       mean_duration_s,
+       round(p95_duration_s / p50_duration_s, 3) AS p95_over_p50
+FROM ranked
+WHERE rank <= 5
+ORDER BY rank
+"""
+
+
+def _views(spark: SparkSession, names: list[str]) -> None:
+    """Register warehouse tables as Spark SQL views under their own names."""
+    for name in names:
+        read_table(spark, name).createOrReplaceTempView(name)
+
+
+def top_agents_by_p95_duration(spark: SparkSession,
+                               min_sessions: int = MIN_SESSIONS_SQL1) -> DataFrame:
+    """SQL 1. Top five agents by p95 session duration, with a minimum session threshold.
+
+    Population: terminal sessions with a derived duration (the same filter as
+    DF 2 and metric 2). Grain: agent_id, since the question ranks agents, and per
+    version one agent could take several places. Ties: p95, then sessions,
+    then agent_id, so the order is the same on every run."""
+    _views(spark, ["fact_session", "dim_agent"])
+    return spark.sql(SQL1.format(acc=PCT_ACCURACY, min_sessions=min_sessions))
