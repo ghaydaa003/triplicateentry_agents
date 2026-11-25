@@ -34,3 +34,6 @@ def run_queries(sql_file=SQL_FILE) -> None:
         else:
             print(rel)
     con.close()
+
+if __name__ == "__main__":
+    run_queries()

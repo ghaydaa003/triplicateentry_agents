@@ -48,3 +48,10 @@ def write_partitioned(df: pd.DataFrame, out_dir, layout: str = "date") -> dict:
         "total_mb": round(sum(f.stat().st_size for f in files) / 1e6, 1),
         "smallest_file_kb": round(min(f.stat().st_size for f in files) / 1e3, 1),
     }
+
+
+if __name__ == "__main__":
+    from kestrel.common import M1_CURATED_DIR
+
+    activity = pd.read_parquet(M1_CURATED_DIR / "canonical_activity.parquet")
+    print(write_partitioned(activity, M2_DIR / "data" / "parquet" / "activity_by_date", "date"))
