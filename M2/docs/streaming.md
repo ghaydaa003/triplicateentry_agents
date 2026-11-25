@@ -134,3 +134,70 @@ need a new group id (or delete the group's offsets); `--fresh` only empties our 
 crash with no committed offset, must still see every record. After that, the committed offsets
 decide, and committing only after the write is what makes a restart continue exactly where the last
 successful write ended.
+
+## 7. BONUS: watermark and one-minute tenant windows
+
+Switched on with `--watermark`; the core run above is unchanged without it.
+Code: `kestrel/stream/windows.py`; table: `stream_tenant_minute` (in `ddl.sql`).
+
+```bash
+python -m kestrel.stream.consumer --group bonus-watermark --fresh --watermark --idle-timeout 20
+```
+
+**Watermark (60 s, on `event_time`, never `ingest_time`).** The consumer keeps the newest
+`event_time` it has **accepted**, and rejects a record more than 60 s behind it as
+`LATE_BEYOND_WATERMARK`. Only accepted records move it, so a broken record with a wild timestamp
+cannot push it forward. Every catch is printed with how late it was. From the real run:
+
+```
+watermark caught line 122 (ev_0933714): event_time 00:10:08 is 1,067.2 s behind 00:27:55,
+    the newest event_time every partition has reached (limit 60 s)
+watermark caught line 1786 (ev_0931758): event_time 00:26:21 is 219.7 s behind 00:30:00, ...
+```
+
+### Result of the real run (Kafka, 3 partitions, started after the producer finished)
+
+| Outcome | Records |
+|---|---:|
+| accepted | 8,852 |
+| LATE_BEYOND_WATERMARK | 77 |
+| all other reasons (same counts as the core run in section 4) | 645 |
+| **total** | **9,574** |
+| one-minute tenant windows published to `stream_tenant_minute` | 43 |
+
+All 77 come out of the accepted records (8,929 in the core run, 8,852 here); every other reason keeps
+exactly its core-run count. They are far behind, not borderline: the smallest gap in the printed
+examples is 219.7 s, against a 60 s limit.
+
+**One maximum per partition.** The consumer reads the three partitions in batches, so one partition
+can be read minutes ahead of the others. With one shared maximum, every record of a slower partition
+would then look late when it is not. So each partition keeps its own maximum, and the watermark
+follows the **slowest** one (the usual Kafka Streams / Flink rule). There is no watermark until every
+partition has delivered a record. The price is that the watermark is cautious: it never rejects an
+on-time record, but when the partitions are read far apart it can let a late one through.
+
+How many it catches depends on how far apart the partitions are read. Checked on the same feed with a
+simulated broker (real database), and against the real run:
+
+| How the partitions are read | Records caught | Also late when the file is read in order? |
+|---|---:|---|
+| the file in order (one partition): the reference | 102 | n/a |
+| simulated: 3 partitions, 7 records at a time from each | 101 | all 101 |
+| simulated: 3 partitions, 2,500 at a time from each (a backlog) | 50 | all 50 |
+| **real Kafka run** (consumer started after the producer finished) | **77** | between the two simulated cases, as expected |
+
+**Windows.** One-minute, non-overlapping windows per tenant over the accepted records, counting
+events and denied tool calls (`tool.call` with status `denied`). A window is published to
+`stream_tenant_minute` once the watermark has passed its end; windows still open at EOS are closed
+then (`closed_by = 'eos'`).
+
+**How the window handles late data.** A window is published only after the watermark has passed its
+end, and the watermark rejects anything more than 60 s behind. So a record that would land in an
+already-published window is always rejected as `LATE_BEYOND_WATERMARK`: it never changes a count
+that was already published. The code asserts this, and `tests/test_windows.py` checks it. The check
+runs at the moment of the decision, so an event that was parked waiting for its `session.start` and
+fell behind the watermark in the meantime is rejected too, rather than reopening a closed window.
+
+**Limitation.** The open windows live in memory. After a crash, the records written before the crash
+are skipped on replay and are not counted again, so the windows open at that moment undercount.
+`--fresh` rebuilds everything from the start.
