@@ -81,7 +81,7 @@ To start from empty (database and topics): `docker compose down -v` then `docker
 | `kestrel/warehouse/ddl.sql`, `load_facts.py` | Star schema; session, prompt-turn, tool-call, rejected facts | Ghaydaa |
 | `kestrel/warehouse/load_dims.py` | The six dimensions | Mariam Hesham |
 | `kestrel/warehouse/load_security_facts.py` | Network-flow, sandbox-decision, SIEM-alert facts | Mariam Nehad |
-| `kestrel/storage/` | Partitioned Parquet, CSV benchmark, DuckDB policy flatten, source catalogue | Mariam Hesham |
+| `kestrel/storage/` | Partitioned Parquet, CSV benchmark, DuckDB policy flatten (`duckdb_policies.py`), DuckDB lake queries (`duckdb_queries.py` + `.sql`), source catalogue | Mariam Hesham |
 | `kestrel/stream/` | Kafka producer and consumer (+ bonus windows) | Mariam Nehad |
 | `kestrel/spark/` | Ten analyses, eleven metrics, explain() notes | all three |
 | `tests/` | Broken-input demo, run-twice idempotency test, no-free-text-on-stream test | Ghaydaa / Nehad |

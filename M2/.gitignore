@@ -17,3 +17,4 @@ data/curated/*.parquet
 data/parquet/
 data/csv/
 data/benchmark/
+data/warehouse_parquet/
