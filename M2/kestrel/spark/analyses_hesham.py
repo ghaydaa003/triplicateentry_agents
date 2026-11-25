@@ -197,3 +197,26 @@ def largest_wow_violation_increase(spark: SparkSession,
     apart). Increase in percentage points. One row per version: its largest increase."""
     _views(spark, ["fact_tool_call", "dim_date"])
     return spark.sql(SQL3.format(min_judged=min_judged))
+
+
+
+def run_hesham(spark: SparkSession, *, persist: bool = True) -> dict[str, int]:
+    """Run DF 3, SQL 1 and SQL 3 and write each as a named PostgreSQL table."""
+    produced = {
+        "df3_token_cost_turn_distribution": token_cost_turn_distribution(spark),
+        "sql1_top_agents_p95_duration": top_agents_by_p95_duration(spark),
+        "sql3_wow_violation_increase": largest_wow_violation_increase(spark),
+    }
+    return {name: (save_result(frame, name) if persist else frame.count())
+            for name, frame in produced.items()}
+
+
+if __name__ == "__main__":
+    from kestrel.spark.session import get_spark, stop_spark
+
+    spark = get_spark()
+    try:
+        for table, rows in run_hesham(spark).items():
+            print(f"{table:<40} {rows:>6,} rows")
+    finally:
+        stop_spark()
