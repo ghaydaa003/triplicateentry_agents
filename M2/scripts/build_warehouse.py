@@ -27,35 +27,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import pandas as pd
-
 from kestrel.spark.session import WAREHOUSE_PARQUET, export_warehouse_to_parquet
-from kestrel.warehouse.load_dims import (
-    build_dim_date, build_dim_time, load_dimensions,
-)
-from kestrel.warehouse.load_facts import load_all, make_engine, upsert
-
-
-def load_calendar(engine) -> dict[str, int]:
-    """Load dim_date and dim_time.
-
-    STOPGAP. These belong in load_dims.load_dimensions() with the others, and
-    Mariam Hesham is adding them there - the tables did not exist when she
-    wrote it. Until then this keeps the chain unbroken. Delete this function
-    once load_dimensions() covers them, and drop the two calls below.
-
-    The range is measured, not assumed: whole calendar months from the earliest
-    event to the latest. A sandbox_audit line lands on 2026-01-30 23:59:28Z
-    once its +2h clock offset is applied, and the stream replays 2026-04-01, so
-    a range of "the pack is 31 Jan to 31 Mar" would break the foreign key at
-    both ends.
-    """
-    dates = build_dim_date(pd.Timestamp("2026-01-01"), pd.Timestamp("2026-04-30"))
-    times = build_dim_time()
-    return {
-        "dim_date": upsert(engine, "dim_date", dates, ["date_key"]),
-        "dim_time": upsert(engine, "dim_time", times, ["time_key"]),
-    }
+from kestrel.warehouse.load_dims import load_dimensions
+from kestrel.warehouse.load_facts import load_all, make_engine
 
 
 def apply_schema(engine) -> None:
@@ -95,27 +69,22 @@ def main() -> int:
     engine = make_engine()
     preflight(engine)
 
-    print("1/5  schema ...", flush=True)
+    print("1/4  schema ...", flush=True)
     t0 = time.time()
     apply_schema(engine)
     print(f"     ddl.sql applied  ({time.time() - t0:.0f}s)")
 
-    print("2/5  dimensions ...", flush=True)
+    print("2/4  dimensions ...", flush=True)
     t0 = time.time()
     dims = load_dimensions(engine)
     print(f"     {dims}  ({time.time() - t0:.0f}s)")
 
-    print("3/5  calendar ...", flush=True)
-    t0 = time.time()
-    cal = load_calendar(engine)
-    print(f"     {cal}  ({time.time() - t0:.0f}s)")
-
-    print("4/5  facts ...", flush=True)
+    print("3/4  facts ...", flush=True)
     t0 = time.time()
     facts = load_all(engine)
     print(f"     {facts}  ({time.time() - t0:.0f}s)")
 
-    print("5/5  parquet for Spark ...", flush=True)
+    print("4/4  parquet for Spark ...", flush=True)
     t0 = time.time()
     exported = export_warehouse_to_parquet(engine)
     print(f"     {sum(exported.values()):,} rows -> {WAREHOUSE_PARQUET}"

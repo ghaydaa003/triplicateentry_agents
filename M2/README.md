@@ -91,9 +91,49 @@ To start from empty (database and topics): `docker compose down -v` then `docker
 
 ---
 
-## 4. Spark without a local Java install
+## 4. Build the warehouse
+
+One command, from `M2/`, with the containers up:
+
+```bash
+python scripts/build_warehouse.py
+```
+
+It applies `ddl.sql`, loads the dimensions (including `dim_date`, `dim_time` and
+the source-file catalogue), loads the four activity facts, and exports the whole
+warehouse to Parquet for Spark. Every step is idempotent: run it again and the
+row counts do not move.
+
+---
+
+## 5. Analytical storage: Parquet and DuckDB
+
+Run after the warehouse exists. Each writes under `data/` and prints its own
+summary.
+
+```bash
+python -m kestrel.storage.parquet_write          # -> data/parquet/activity_by_date
+python -m kestrel.storage.duckdb_queries         # SQL straight over those files
+python -m kestrel.storage.benchmark_csv_vs_parquet   # size, query time, file count
+```
+
+The source-file catalogue is not a separate step: `load_dimensions()` loads it as
+part of `build_warehouse.py`.
+
+---
+
+## 6. Spark without a local Java install
+
+Spark does not run on native Windows: it needs a Hadoop helper (`winutils.exe`
+and `hadoop.dll`) that pip does not ship, and reading a local file fails with
+`UnsatisfiedLinkError: NativeIO$Windows.access0`. Use the container.
 
 ```bash
 docker compose --profile spark build spark
 docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_df
+docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_sql
+docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_hesham
+docker compose --profile spark run --rm spark python -m kestrel.spark.metrics
+docker compose --profile spark run --rm spark python -m kestrel.spark.metrics_hesham
+docker compose --profile spark run --rm spark python scripts/explain_plan.py
 ```
