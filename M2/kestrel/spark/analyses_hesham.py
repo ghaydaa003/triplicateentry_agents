@@ -134,3 +134,66 @@ def top_agents_by_p95_duration(spark: SparkSession,
     then agent_id, so the order is the same on every run."""
     _views(spark, ["fact_session", "dim_agent"])
     return spark.sql(SQL1.format(acc=PCT_ACCURACY, min_sessions=min_sessions))
+
+
+
+# SQL 3: same stability rule as SQL 1, applied to the judged calls in one week.
+MIN_JUDGED_SQL3 = 500
+
+SQL3 = """
+WITH weekly AS (
+    SELECT c.agent_id, c.release_version, d.iso_year_week,
+           CAST(date_trunc('week', min(d.full_date)) AS DATE)          AS week_start,
+           count(DISTINCT d.full_date)                                AS days,
+           count(c.is_policy_violation)                               AS judged,
+           sum(CASE WHEN c.is_policy_violation THEN 1 ELSE 0 END)     AS violations
+    FROM fact_tool_call c
+    JOIN dim_date d ON d.date_key = c.date_key
+    GROUP BY c.agent_id, c.release_version, d.iso_year_week
+),
+eligible AS (
+    SELECT *, violations / judged AS rate
+    FROM weekly
+    WHERE days = 7 AND judged >= {min_judged}
+),
+wow AS (
+    SELECT e.*,
+           LAG(iso_year_week) OVER w AS prev_week,
+           LAG(week_start)    OVER w AS prev_week_start,
+           LAG(rate)          OVER w AS prev_rate,
+           LAG(judged)        OVER w AS prev_judged
+    FROM eligible e
+    WINDOW w AS (PARTITION BY agent_id, release_version ORDER BY week_start)
+),
+increases AS (
+    SELECT *, rate - prev_rate AS increase
+    FROM wow
+    WHERE prev_rate IS NOT NULL AND datediff(week_start, prev_week_start) = 7
+),
+best AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY agent_id, release_version
+                                 ORDER BY increase DESC, week_start) AS rn
+    FROM increases
+)
+SELECT ROW_NUMBER() OVER (ORDER BY increase DESC, agent_id, release_version) AS rank,
+       agent_id, release_version,
+       prev_week, iso_year_week AS week,
+       prev_judged, round(prev_rate, 6) AS prev_violation_rate,
+       judged, violations, round(rate, 6) AS violation_rate,
+       round(increase * 100, 3) AS increase_pp
+FROM best
+WHERE rn = 1
+ORDER BY rank
+"""
+
+
+def largest_wow_violation_increase(spark: SparkSession,
+                                   min_judged: int = MIN_JUDGED_SQL3) -> DataFrame:
+    """SQL 3. Agent versions with the largest week-over-week violation-rate increase.
+
+    Rate = violations / judged tool calls (metric 3; unknown excluded). Weeks are
+    ISO weeks from dim_date; only complete weeks (7 days) with >= min_judged judged
+    calls are compared, and only with the calendar week right before (7 days
+    apart). Increase in percentage points. One row per version: its largest increase."""
+    _views(spark, ["fact_tool_call", "dim_date"])
+    return spark.sql(SQL3.format(min_judged=min_judged))
