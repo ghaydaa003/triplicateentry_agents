@@ -20,6 +20,8 @@ tested on the plain file (tests/test_consumer_matches_batch.py).
 Run:  python -m kestrel.stream.consumer                       (team group, earliest)
       python -m kestrel.stream.consumer --fresh               (empty the stream tables first)
       python -m kestrel.stream.consumer --group test-latest --offset-reset latest --idle-timeout 30
+      python -m kestrel.stream.consumer --fresh --watermark   (BONUS: 60 s watermark +
+                                                               1-minute windows, see windows.py)
 """
 from __future__ import annotations
 
@@ -96,13 +98,16 @@ class StreamJudge:
     the same answer as the batch rule "no accepted session.start in the whole input".
     """
 
-    def __init__(self, agent_pairs, tenant_ids, tool_map):
+    def __init__(self, agent_pairs, tenant_ids, tool_map, watermark=None, windows=None):
         self.agent_pairs = agent_pairs
         self.tenant_ids = tenant_ids
         self.tool_map = tool_map
         self.seen_event_ids: set[str] = set()
         self.sessions_with_start: set[str] = set()
         self.parked: dict[str, list] = defaultdict(list)   # session_id -> [(item, reasons)]
+        # BONUS (kestrel/stream/windows.py). None = off, the core pipeline.
+        self.watermark = watermark
+        self.windows = windows
 
     # ---- the checks -------------------------------------------------------------
     def _repair(self, rec: dict) -> tuple[dict, list[str]]:
@@ -173,6 +178,30 @@ class StreamJudge:
         """Decide one message. item = {"value": dict | None, "text": str | None,
         "line": int, ...}. Returns a list of decisions (usually one; accepting a
         session.start can also release events that were parked waiting for it)."""
+        out = self._judge(item)
+        self._after(out)
+        return out
+
+    def _after(self, decisions: list[dict]) -> None:
+        """BONUS only: accepted records move the watermark and fill the windows;
+        a record the watermark rejected is logged with how late it was."""
+        if self.watermark is None:
+            return
+        for d in decisions:
+            if d["decision"] == "accepted":
+                self.watermark.observe(d["row"]["event_time_utc"], d["item"].get("partition", 0))
+                if self.windows is not None:
+                    self.windows.add(d["row"])
+            elif d["reason"] == "LATE_BEYOND_WATERMARK":
+                t = d["item"]["times"]["event_time_utc"]
+                c = self.watermark.record_catch(d["item"]["line"], d["row"]["record_key"], t)
+                if len(self.watermark.caught) <= 5:                 # show the first few
+                    print(f"  watermark caught line {c['line']} ({c['event_id']}): event_time "
+                          f"{t:%H:%M:%S} is {c['behind_s']:,.1f} s behind {c['max_event_time_utc']:%H:%M:%S}, "
+                          f"the newest event_time every partition has reached (limit "
+                          f"{self.watermark.delay.seconds} s)", flush=True)
+
+    def _judge(self, item: dict) -> list[dict]:
         if item.get("value") is None:                       # broken JSON
             return [self._reject(item, "UNPARSEABLE_RECORD")]
 
@@ -209,6 +238,12 @@ class StreamJudge:
 
     # ---- building the outputs ---------------------------------------------------
     def _finalise(self, item, reasons) -> dict:
+        # BONUS: checked HERE, at the moment of the decision, not on arrival: an event
+        # parked waiting for its start may have fallen behind the watermark meanwhile,
+        # and accepting it then would change a window that is already published.
+        t = item["times"]["event_time_utc"]
+        if self.watermark is not None and t is not None and self.watermark.is_too_late(t):
+            reasons = reasons + ["LATE_BEYOND_WATERMARK"]
         if reasons:
             return self._reject(item, pick_reason(reasons))
         return self._accept(item)
@@ -274,11 +309,14 @@ class Store:
     """Writes decisions to PostgreSQL. Every write is an upsert on the natural key, so a
     message replayed after a crash (at-least-once) changes nothing."""
 
-    def __init__(self, url: str = DATABASE_URL):
+    def __init__(self, url: str = DATABASE_URL, windows: bool = False):
         import psycopg2
         self.conn = psycopg2.connect(url.replace("postgresql+psycopg2://", "postgresql://"))
+        needed = ["stream_curated_event", "fact_rejected_record"]       # all in ddl.sql
+        if windows:
+            needed.append("stream_tenant_minute")
         with self.conn, self.conn.cursor() as cur:
-            for table in ("stream_curated_event", "fact_rejected_record"):   # both in ddl.sql
+            for table in needed:
                 cur.execute("SELECT to_regclass(%s)", (table,))
                 if cur.fetchone()[0] is None:
                     raise SystemExit(f"{table} does not exist: apply ddl.sql first "
@@ -288,6 +326,25 @@ class Store:
         with self.conn, self.conn.cursor() as cur:
             cur.execute("TRUNCATE stream_curated_event")
             cur.execute("DELETE FROM fact_rejected_record WHERE ingest_channel = 'stream'")
+            cur.execute("SELECT to_regclass('stream_tenant_minute')")
+            if cur.fetchone()[0] is not None:
+                cur.execute("TRUNCATE stream_tenant_minute")
+
+    def write_windows(self, rows: list[dict]):
+        """BONUS: published one-minute windows, upserted on (tenant_id, window_start_utc)."""
+        if not rows:
+            return
+        from psycopg2.extras import execute_values
+        cols = ["tenant_id", "window_start_utc", "window_end_utc", "event_count",
+                "denied_tool_calls", "closed_by"]
+        with self.conn, self.conn.cursor() as cur:
+            execute_values(cur, f"INSERT INTO stream_tenant_minute ({','.join(cols)}) VALUES %s "
+                                "ON CONFLICT (tenant_id, window_start_utc) DO UPDATE SET "
+                                "window_end_utc = EXCLUDED.window_end_utc, "
+                                "event_count = EXCLUDED.event_count, "
+                                "denied_tool_calls = EXCLUDED.denied_tool_calls, "
+                                "closed_by = EXCLUDED.closed_by",
+                           [[r[c] for c in cols] for r in rows])
 
     def restore_state(self, judge: StreamJudge) -> set[int]:
         """After a restart, rebuild what the judge already knew, and return the source
@@ -357,12 +414,19 @@ def to_wire(decision: dict) -> tuple[str | None, bytes]:
     return key, json.dumps(safe).encode()
 
 
-def run(group: str, offset_reset: str, idle_timeout_s: int, fresh: bool) -> None:
+def run(group: str, offset_reset: str, idle_timeout_s: int, fresh: bool,
+        watermark: bool = False) -> None:
     from kafka import KafkaConsumer, KafkaProducer, TopicPartition
     from kafka.structs import OffsetAndMetadata
 
-    judge = StreamJudge(*load_reference_sets())
-    store = Store()
+    wm = windows = None
+    if watermark:                                       # BONUS
+        from kestrel.stream.windows import TumblingWindows, Watermark
+        n_parts = len(KafkaConsumer(bootstrap_servers=KAFKA_BOOTSTRAP)
+                      .partitions_for_topic(TOPIC_RAW) or {0})
+        wm, windows = Watermark(partitions=n_parts), TumblingWindows()
+    judge = StreamJudge(*load_reference_sets(), watermark=wm, windows=windows)
+    store = Store(windows=watermark)
     if fresh:
         store.wipe_stream_rows()
     already_done = store.restore_state(judge)
@@ -378,6 +442,7 @@ def run(group: str, offset_reset: str, idle_timeout_s: int, fresh: bool) -> None
     counts, read, skipped = Counter(), 0, 0
     processed = defaultdict(lambda: -1)        # partition -> highest offset handled
     eos_targets = None                         # partition -> end offset, once EOS is seen
+    n_windows = [0]                            # BONUS: windows published so far
 
     def commit():
         """Commit, per partition, up to (not past) the oldest message still parked:
@@ -402,6 +467,10 @@ def run(group: str, offset_reset: str, idle_timeout_s: int, fresh: bool) -> None
             producer.send(topic, key=key, value=value)
             counts[d["reason"] if d["decision"] == "rejected" else "accepted"] += 1
         producer.flush()
+        if windows is not None:                                # BONUS: publish closed windows
+            published = windows.close_ready(wm.current)
+            store.write_windows(published)
+            n_windows[0] += len(published)
 
     for msg in consumer:
         processed[msg.partition] = max(processed[msg.partition], msg.offset)
@@ -420,6 +489,10 @@ def run(group: str, offset_reset: str, idle_timeout_s: int, fresh: bool) -> None
         commit()                                               # 3. AFTER the writes
         if eos_targets and all(processed[p] + 1 >= end for p, end in eos_targets.items()):
             route(judge.finish())                              # still waiting -> ORPHAN
+            if windows is not None:                            # BONUS: stream over
+                last = windows.close_all()
+                store.write_windows(last)
+                n_windows[0] += len(last)
             commit()
             break
 
@@ -430,6 +503,9 @@ def run(group: str, offset_reset: str, idle_timeout_s: int, fresh: bool) -> None
     for reason, n in sorted(counts.items(), key=lambda kv: -kv[1]):
         if reason != "accepted":
             print(f"  {reason:<24}{n:>6,}")
+    if wm is not None:
+        print(f"watermark (60 s on event_time): caught {len(wm.caught):,} records | "
+              f"one-minute tenant windows published: {n_windows[0]:,} -> stream_tenant_minute")
     if eos_targets is not None:
         assert read == counts["accepted"] + rejected + skipped, "records lost or doubled!"
     consumer.close()
@@ -444,8 +520,10 @@ def main() -> None:
                     help="stop after this many seconds with no new message")
     ap.add_argument("--fresh", action="store_true",
                     help="delete earlier stream rows from the database first")
+    ap.add_argument("--watermark", action="store_true",
+                    help="BONUS: 60 s watermark on event_time + 1-minute windows per tenant")
     a = ap.parse_args()
-    run(a.group, a.offset_reset, a.idle_timeout, a.fresh)
+    run(a.group, a.offset_reset, a.idle_timeout, a.fresh, a.watermark)
 
 
 if __name__ == "__main__":

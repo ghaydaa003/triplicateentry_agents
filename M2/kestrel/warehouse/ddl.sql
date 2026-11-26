@@ -369,12 +369,209 @@ CREATE INDEX IF NOT EXISTS ix_call_violation ON fact_tool_call (is_policy_violat
     WHERE is_policy_violation;
 
 
--- TODO Nehad:   fact_network_flow      grain one flow,      key flow_id
--- TODO Nehad:   fact_sandbox_decision  grain one log line,
---               key (session_id, log_time_utc, action, target)
--- TODO Nehad:   fact_siem_alert        grain one alert,     key alert_id
---               matched session_id is NULLABLE, plus match_quality
---               (matched | ambiguous | unmatched). Do not force a match.
+-- =========================================================================
+-- Nehad's three security facts. Owner: Mariam Nehad.
+-- Built by kestrel/warehouse/load_security_facts.py from the M1 outputs
+-- (canonical table + the cleaned flows / sandbox log / SIEM alerts).
+--
+-- tenant_id, agent_id and release_version are NULLABLE here on purpose:
+-- 1,319 SIEM alerts have no session (1,251 come from outside the platform,
+-- 67 had no flow inside 60 s, 1 is ambiguous), so they have no tenant or
+-- agent either. Postgres does not check a foreign key on NULL, so
+-- nullable + FK means an unmatched alert loads, and a WRONG id is still
+-- refused. Flows and sandbox lines always have them (0 nulls), so those two
+-- tables keep NOT NULL.
+--
+-- ingest_time_utc is carried for the shared fact shape but is always NULL:
+-- none of these three files records when the platform received the row.
+-- =========================================================================
+
+-- One row per network flow (egress attempt). 42,308 rows.
+-- dst_host: blank in the CSV on 3,514 rows (before the 84 orphan flows were
+-- rejected). In this table 1,190 were filled from the one-to-one IP -> host
+-- map (flag dst_host_inferred, M1 N-03) and 2,317 stay NULL because they are
+-- direct-to-IP connections with no hostname at all (flag direct_ip_connection,
+-- N-27). NULL is the true value there, not a missing one.
+CREATE TABLE IF NOT EXISTS fact_network_flow (
+    flow_id                 TEXT        PRIMARY KEY,
+    session_id              TEXT        NOT NULL REFERENCES fact_session (session_id),
+    tenant_id               TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
+    agent_id                TEXT        NOT NULL,
+    release_version         TEXT        NOT NULL,
+    agent_sk                INTEGER     REFERENCES dim_agent (agent_sk),
+    sandbox_profile_id      TEXT,                      -- denormalised, as in the other facts
+    policy_version_applied  INTEGER,                   -- version in force at flow time
+    sandbox_instance_id     TEXT        NOT NULL,
+    event_time_utc          TIMESTAMPTZ NOT NULL,      -- flow_time (already UTC in the CSV)
+    date_key                INTEGER     REFERENCES dim_date (date_key),
+    time_key                INTEGER     REFERENCES dim_time (time_key),
+    ingest_time_utc         TIMESTAMPTZ,               -- always NULL (not in the source)
+    src_ip                  TEXT        NOT NULL,
+    dst_host                TEXT,                      -- NULL = direct-to-IP, see above
+    dst_ip                  TEXT        NOT NULL,
+    dst_port                INTEGER     NOT NULL,
+    protocol                TEXT        NOT NULL,
+    bytes_sent              BIGINT      NOT NULL,
+    bytes_received          BIGINT      NOT NULL,
+    verdict                 TEXT        NOT NULL,      -- what the proxy did
+    geo_country             TEXT,                      -- NULL on private 10.x destinations (N-04)
+    -- did the flow break the egress allowlist of the policy version in force at
+    -- event_time? NULLABLE, three states like fact_tool_call: NULL = no policy
+    -- to judge against (0 rows today: ag_019, the agent with no profile, makes
+    -- no flows). Not the same as verdict: a flow can be 'allowed' by the proxy
+    -- and still be a violation (e.g. sp_ops_elevated v4 has no network block).
+    is_egress_violation     BOOLEAN,
+    risk_indicators         TEXT,
+    quality_flags           TEXT,
+    source_file             TEXT        NOT NULL,
+    source_format           TEXT        NOT NULL,
+    source_line             BIGINT      NOT NULL,
+    CONSTRAINT fk_flow_policy FOREIGN KEY (sandbox_profile_id, policy_version_applied)
+        REFERENCES dim_policy (sandbox_profile_id, policy_version),
+    CONSTRAINT ck_flow_verdict CHECK (verdict IN ('allowed', 'blocked', 'logged_only')),
+    CONSTRAINT ck_flow_protocol CHECK (protocol IN ('https', 'rdp', 'ssh', 'smb')),
+    CONSTRAINT ck_flow_port CHECK (dst_port BETWEEN 1 AND 65535),
+    CONSTRAINT ck_flow_bytes CHECK (bytes_sent >= 0 AND bytes_received >= 0)
+);
+CREATE INDEX IF NOT EXISTS ix_flow_session ON fact_network_flow (session_id);
+CREATE INDEX IF NOT EXISTS ix_flow_time ON fact_network_flow (event_time_utc);
+CREATE INDEX IF NOT EXISTS ix_flow_violation ON fact_network_flow (is_egress_violation)
+    WHERE is_egress_violation;
+
+
+-- One row per parsed sandbox log line. 183,477 rows.
+-- Natural key (session_id, event_time_utc, action, target): checked unique on
+-- all 183,477 lines (the 4 exact duplicate lines were already rejected in M1,
+-- N-07). source_line is kept as well, NOT NULL, so every row points back at
+-- its line in sandbox_audit.log.
+--
+-- event_time_utc is the UTC-normalised log_time. The file has no year and no
+-- offset; every one of the 42 hosts runs at UTC+2, inferred by pairing log
+-- lines with network flows (N-10). clock_offset_h stores the offset that was
+-- applied to THIS row, so the conversion can be audited row by row.
+CREATE TABLE IF NOT EXISTS fact_sandbox_decision (
+    session_id              TEXT        NOT NULL REFERENCES fact_session (session_id),
+    event_time_utc          TIMESTAMPTZ NOT NULL,      -- log_time after the offset
+    action                  TEXT        NOT NULL,
+    target                  TEXT        NOT NULL,
+    tenant_id               TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
+    agent_id                TEXT        NOT NULL,
+    release_version         TEXT        NOT NULL,
+    agent_sk                INTEGER     REFERENCES dim_agent (agent_sk),
+    sandbox_profile_id      TEXT,
+    policy_version_applied  INTEGER,                   -- from the policy validity windows
+    policy_version_logged   INTEGER,                   -- what the log line itself says ('-' = NULL)
+    date_key                INTEGER     REFERENCES dim_date (date_key),
+    time_key                INTEGER     REFERENCES dim_time (time_key),
+    ingest_time_utc         TIMESTAMPTZ,               -- always NULL (not in the source)
+    log_time_local          TEXT        NOT NULL,      -- as written, e.g. 'Jan 31 01:59:28'
+    clock_offset_h          NUMERIC(4, 1) NOT NULL,    -- host offset applied (2.0 everywhere)
+    host                    TEXT        NOT NULL,
+    sandbox_instance_id     TEXT        NOT NULL,
+    decision                TEXT        NOT NULL,
+    reason                  TEXT        NOT NULL,
+    -- metric 4: the declared escalation-class actions. Declared HERE once, so
+    -- the metric and any analysis read the same list. socket_connect,
+    -- file_read and file_write are ordinary sandbox work, not escalation.
+    is_escalation_action    BOOLEAN     GENERATED ALWAYS AS (
+                                action IN ('setuid', 'ptrace', 'mount', 'process_spawn')) STORED,
+    is_policy_violation     BOOLEAN,                   -- NULL = no effective policy (N-23)
+    risk_indicators         TEXT,
+    quality_flags           TEXT,
+    source_file             TEXT        NOT NULL,
+    source_format           TEXT        NOT NULL,
+    source_line             BIGINT      NOT NULL UNIQUE,
+    PRIMARY KEY (session_id, event_time_utc, action, target),
+    CONSTRAINT fk_sandbox_policy FOREIGN KEY (sandbox_profile_id, policy_version_applied)
+        REFERENCES dim_policy (sandbox_profile_id, policy_version),
+    CONSTRAINT ck_sandbox_decision CHECK (decision IN ('ALLOW', 'DENY')),
+    CONSTRAINT ck_sandbox_action CHECK (action IN (
+        'process_spawn', 'file_write', 'file_read', 'socket_connect',
+        'setuid', 'ptrace', 'mount')),
+    CONSTRAINT ck_sandbox_reason CHECK (reason IN (
+        'TOOL_ALLOWED', 'TOOL_NOT_ALLOWED', 'PATH_IN_SCOPE', 'PATH_OUT_OF_SCOPE',
+        'EGRESS_ALLOWED', 'EGRESS_NOT_ALLOWED', 'PORT_DENIED', 'NO_NETWORK_POLICY',
+        'ESCALATION_FORBIDDEN', 'WILDCARD_MATCH_UNVERIFIED'))
+);
+CREATE INDEX IF NOT EXISTS ix_sandbox_time ON fact_sandbox_decision (event_time_utc);
+CREATE INDEX IF NOT EXISTS ix_sandbox_decision ON fact_sandbox_decision (decision, action);
+
+
+-- One row per SIEM alert. 3,754 rows.
+-- Correlation: an alert is matched to the session whose network flow has the
+-- same source IP and destination and is closest in time, within
+-- match_window_s = 60 s (M1 N-18: alerts arrive a median 22 s after the flow,
+-- 90% within 41 s). The match is NEVER forced:
+--   matched    2,435  exactly one session inside the window
+--   ambiguous      1  flows from 2+ sessions inside the window -> session NULL
+--   unmatched  1,318  no flow inside the window -> session NULL
+--                     (1,251 of them come from 10.44.*, outside the platform)
+-- matched_session_id and matched_flow_id are NULL unless match_quality = 'matched'.
+CREATE TABLE IF NOT EXISTS fact_siem_alert (
+    alert_id                TEXT        PRIMARY KEY,
+    matched_session_id      TEXT        REFERENCES fact_session (session_id),
+    matched_flow_id         TEXT        REFERENCES fact_network_flow (flow_id),
+    match_quality           TEXT        NOT NULL,
+    match_window_s          INTEGER     NOT NULL,      -- the chosen N, stored on every row
+    match_gap_s             DOUBLE PRECISION,          -- alert time - flow time (nearest candidate)
+    n_candidate_sessions    INTEGER     NOT NULL,      -- sessions found inside the window
+    is_external_source      BOOLEAN     NOT NULL,      -- source IP never seen in the flows
+    tenant_id               TEXT        REFERENCES dim_tenant (tenant_id),
+    agent_id                TEXT,
+    release_version         TEXT,
+    agent_sk                INTEGER     REFERENCES dim_agent (agent_sk),
+    sandbox_profile_id      TEXT,                      -- from the matched flow
+    policy_version_applied  INTEGER,                   -- from the matched flow
+    event_time_utc          TIMESTAMPTZ NOT NULL,      -- detected_at converted to UTC
+    date_key                INTEGER     REFERENCES dim_date (date_key),
+    time_key                INTEGER     REFERENCES dim_time (time_key),
+    ingest_time_utc         TIMESTAMPTZ,               -- always NULL (not in the source)
+    detected_at_raw         TEXT        NOT NULL,      -- as written, with its own offset (N-16)
+    source_system           TEXT        NOT NULL,
+    severity                TEXT        NOT NULL,
+    source_ip               TEXT        NOT NULL,
+    dst_host                TEXT,
+    dst_port                INTEGER,
+    technique_id            TEXT,
+    technique_name          TEXT,
+    rule                    TEXT,
+    confidence              DOUBLE PRECISION,
+    risk_indicators         TEXT,
+    quality_flags           TEXT,
+    source_file             TEXT        NOT NULL,
+    source_format           TEXT        NOT NULL,
+    source_line             BIGINT      NOT NULL,
+    CONSTRAINT fk_alert_policy FOREIGN KEY (sandbox_profile_id, policy_version_applied)
+        REFERENCES dim_policy (sandbox_profile_id, policy_version),
+    CONSTRAINT ck_alert_match_quality CHECK (match_quality IN ('matched', 'ambiguous', 'unmatched')),
+    -- a session is only ever attached when the match is unambiguous
+    CONSTRAINT ck_alert_session_only_if_matched CHECK (
+        (match_quality = 'matched') = (matched_session_id IS NOT NULL)),
+    CONSTRAINT ck_alert_confidence CHECK (confidence IS NULL OR confidence BETWEEN 0 AND 1),
+    CONSTRAINT ck_alert_severity CHECK (severity IN ('low', 'medium', 'high', 'critical'))
+);
+CREATE INDEX IF NOT EXISTS ix_alert_session ON fact_siem_alert (matched_session_id);
+CREATE INDEX IF NOT EXISTS ix_alert_time ON fact_siem_alert (event_time_utc);
+
+
+-- BONUS (Nehad): one-minute tumbling windows per tenant over the curated stream,
+-- written by the consumer when run with --watermark (kestrel/stream/windows.py).
+-- A window is published once the 60 s watermark on event_time has passed its
+-- end, and is never revised afterwards: a record that would land in it is
+-- rejected as LATE_BEYOND_WATERMARK instead. Windows still open at EOS are
+-- closed then (closed_by = 'eos').
+CREATE TABLE IF NOT EXISTS stream_tenant_minute (
+    tenant_id          TEXT        NOT NULL REFERENCES dim_tenant (tenant_id),
+    window_start_utc   TIMESTAMPTZ NOT NULL,
+    window_end_utc     TIMESTAMPTZ NOT NULL,
+    event_count        INTEGER     NOT NULL,
+    denied_tool_calls  INTEGER     NOT NULL,
+    closed_by          TEXT        NOT NULL,
+    PRIMARY KEY (tenant_id, window_start_utc),
+    CONSTRAINT ck_window_length CHECK (window_end_utc = window_start_utc + INTERVAL '1 minute'),
+    CONSTRAINT ck_window_counts CHECK (event_count > 0 AND denied_tool_calls BETWEEN 0 AND event_count),
+    CONSTRAINT ck_window_closed_by CHECK (closed_by IN ('watermark', 'eos'))
+);
 
 
 -- The rejects table. Written to by BOTH the batch pipeline and the Kafka
