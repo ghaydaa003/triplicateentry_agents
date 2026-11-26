@@ -447,6 +447,7 @@ The two unpriced-model agents are **ag_008 (tn_003) and ag_031 (tn_005)**: every
 
 ### Spark against the M1 evidence
 Metrics 3, 6 and 11 were first measured on the M1 data (the sections above), then recomputed in Spark from the warehouse. All values agree: 3a 2.17%, 6a 8.01%, 6b 1.41%, 6c 2.81%, 11a 4,055.11498 USD. The only digit-level difference is 11d (4,087.309522 vs 4,087.30957 in pandas): the warehouse stores each turn's cost rounded to 6 decimals (`NUMERIC(18,6)`), and Spark sums those rounded values. Metric 3b (egress) is pending fact_network_flow; the M1 data gives 7,458 / 42,308 = 17.63%.
+
 Two further agreements, computed independently by different members: metric 3a's numerator (6,583 violating tool calls) equals the number of violations in DF 4's escalation chain (Ghaydaa), and metric 11b (32,484 turns without a cost) equals the count of non-null `cost_flag` in fact_prompt_turn (Ghaydaa's loader). Nehad's fact_network_flow takes `is_egress_violation` from the same M1 `policy.egress_violation`, and its 7,458 / 42,308 = 17.63% equals metric 3's M1 evidence.
 
 SQL 1 uses metric 2's population: over the same filter its overall p95 is 39.544 s approximate and 39.56 s exact (97,952 sessions), the same as metric 2, so SQL 1 and DF 2 agree.
