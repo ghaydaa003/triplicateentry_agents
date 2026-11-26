@@ -14,7 +14,7 @@ schema, a live Kafka feed, and the analysis redone in Spark. `M1/` is finished a
 
 **You need:** Git, Python 3.11+, Java 17+ (for Spark), and Docker Desktop (running).
 On Windows, run everything inside WSL Ubuntu (Spark does not run well on native Windows),
-or use the `spark` container (section 4).
+or use the `spark` container (section 6).
 
 ```bash
 git clone https://github.com/ghaydaa003/triplicateentry_agents.git
@@ -25,10 +25,12 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-**Raw data.** Put the 11 files of the telemetry pack **directly** in `data/raw/`:
+**Raw data.** Unzip the telemetry pack (the file name may differ, e.g. `dataset.zip`) into `data/raw/`.
+If the files land in a sub-folder, move them up so the 11 files sit **directly** in `data/raw/`:
 ```bash
 unzip "<path>/dataset_project.zip" -d data/raw
 mv data/raw/kestrel-telemetry-pack-v1/* data/raw/ && rmdir data/raw/kestrel-telemetry-pack-v1
+# any other folder name:  for d in data/raw/*/; do mv "$d"* data/raw/ && rmdir "$d"; done
 ls data/raw        # 11 files, including stream_events.json and incident_labels.csv
 ```
 
@@ -160,6 +162,10 @@ docker compose --profile spark run --rm spark python scripts/explain_plan.py
 docker compose --profile spark run --rm spark python scripts/write_metrics_doc.py
 ```
 
+If `analyses_nehad`, `write_metrics_doc.py` or `metrics_nehad` stops with
+"detection_predictions does not exist", `detection` has not been run on this database:
+run `python -m kestrel.spark.detection`, then those three again.
+
 `write_metrics_doc.py` builds `docs/metrics.md` from all three metric modules
 at once, so there is no need to run `metrics`, `metrics_hesham` or
 `metrics_nehad` separately unless you want one owner's rows on their own.
@@ -168,6 +174,9 @@ docker compose --profile spark run --rm spark python -m kestrel.spark.metrics
 docker compose --profile spark run --rm spark python -m kestrel.spark.metrics_hesham
 docker compose --profile spark run --rm spark python -m kestrel.spark.metrics_nehad
 ```
+
+`WARN` lines from Spark, `FutureWarning: PySpark does not yet fully support pandas >= 3.0.0`
+and `DeprecationWarning: key_serializer ...` from Kafka are expected and harmless.
 
 ---
 
@@ -201,3 +210,15 @@ Catches the late records (77 in our run; the exact count depends on how far apar
 three partitions are read) and writes the windows to `stream_tenant_minute`.
 
 `docker compose down -v` empties Kafka as well: run the producer again after it.
+
+---
+
+## 8. Tests
+
+With the containers up and the warehouse built (sections 1 and 4):
+```bash
+python -m pytest
+```
+Expected: 116 tests, 0 failed. A few tests need Spark/Java or the running services and are
+skipped when those are missing. "PySpark does not yet fully support pandas >= 3" warnings are
+harmless.
