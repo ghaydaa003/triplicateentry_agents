@@ -152,7 +152,7 @@ Types are PostgreSQL types. "Source" says where each column comes from.
 - UTC, not local time: tenants run in three regions (eu-west-1, us-east-1, me-south-1), so a single local hour is not defined.
 
 ## 2. Facts
-Owners: fact_session, fact_prompt_turn, fact_tool_call, fact_rejected_record: Ghaydaa (`warehouse/load_facts.py`); stream_curated_event: Mariam Nehad (Kafka consumer). Column lists below are generated from the PostgreSQL catalogue (`information_schema`), so they match the database exactly; the reason behind each column is in the comments of `warehouse/ddl.sql`. Every fact keeps `source_file` / `source_format` / `source_line` (or `line_number`) pointing back to the raw record.
+Owners: fact_session, fact_prompt_turn, fact_tool_call, fact_rejected_record: Ghaydaa (`warehouse/load_facts.py`); fact_network_flow, fact_sandbox_decision, fact_siem_alert: Mariam Nehad (`warehouse/load_security_facts.py`); stream_curated_event: Mariam Nehad (Kafka consumer).
 ### fact_session
 **Grain:** one row per session (`session_id`); its start and terminal events are folded into this row. **Rows (this load):** 100,000.
 
@@ -310,6 +310,113 @@ Owners: fact_session, fact_prompt_turn, fact_tool_call, fact_rejected_record: Gh
 | kafka_partition | integer | yes |  |
 | kafka_offset | bigint | yes |  |
 
+### fact_network_flow
+**Grain:** one row per accepted egress attempt (`flow_id`); `is_egress_violation` from M1 `policy.egress_violation` against the policy version in force at flow time. **Rows (this load):** 42,308.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| flow_id | text | no | PRIMARY KEY |
+| session_id | text | no | FOREIGN KEY |
+| tenant_id | text | no | FOREIGN KEY |
+| agent_id | text | no |  |
+| release_version | text | no |  |
+| agent_sk | integer | yes | FOREIGN KEY |
+| sandbox_profile_id | text | yes | FOREIGN KEY |
+| policy_version_applied | integer | yes | FOREIGN KEY |
+| sandbox_instance_id | text | no |  |
+| event_time_utc | timestamp with time zone | no |  |
+| date_key | integer | yes | FOREIGN KEY |
+| time_key | integer | yes | FOREIGN KEY |
+| ingest_time_utc | timestamp with time zone | yes |  |
+| src_ip | text | no |  |
+| dst_host | text | yes |  |
+| dst_ip | text | no |  |
+| dst_port | integer | no |  |
+| protocol | text | no |  |
+| bytes_sent | bigint | no |  |
+| bytes_received | bigint | no |  |
+| verdict | text | no |  |
+| geo_country | text | yes |  |
+| is_egress_violation | boolean | yes |  |
+| risk_indicators | text | yes |  |
+| quality_flags | text | yes |  |
+| source_file | text | no |  |
+| source_format | text | no |  |
+| source_line | bigint | no |  |
+
+### fact_sandbox_decision
+**Grain:** one row per accepted sandbox_audit.log decision; times are UTC after the inferred host-clock offset. **Rows (this load):** 183,477.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| session_id | text | no | FOREIGN KEY, PRIMARY KEY |
+| event_time_utc | timestamp with time zone | no | PRIMARY KEY |
+| action | text | no | PRIMARY KEY |
+| target | text | no | PRIMARY KEY |
+| tenant_id | text | no | FOREIGN KEY |
+| agent_id | text | no |  |
+| release_version | text | no |  |
+| agent_sk | integer | yes | FOREIGN KEY |
+| sandbox_profile_id | text | yes | FOREIGN KEY |
+| policy_version_applied | integer | yes | FOREIGN KEY |
+| policy_version_logged | integer | yes |  |
+| date_key | integer | yes | FOREIGN KEY |
+| time_key | integer | yes | FOREIGN KEY |
+| ingest_time_utc | timestamp with time zone | yes |  |
+| log_time_local | text | no |  |
+| clock_offset_h | numeric | no |  |
+| host | text | no |  |
+| sandbox_instance_id | text | no |  |
+| decision | text | no |  |
+| reason | text | no |  |
+| is_escalation_action | boolean | yes |  |
+| is_policy_violation | boolean | yes |  |
+| risk_indicators | text | yes |  |
+| quality_flags | text | yes |  |
+| source_file | text | no |  |
+| source_format | text | no |  |
+| source_line | bigint | no | UNIQUE |
+
+### fact_siem_alert
+**Grain:** one row per accepted SIEM alert (`alert_id`); `matched_session_id` is NULL by design for ambiguous and unmatched alerts. **Rows (this load):** 3,754.
+
+| Column | Type | Nullable | Key |
+|---|---|---|---|
+| alert_id | text | no | PRIMARY KEY |
+| matched_session_id | text | yes | FOREIGN KEY |
+| matched_flow_id | text | yes | FOREIGN KEY |
+| match_quality | text | no |  |
+| match_window_s | integer | no |  |
+| match_gap_s | double precision | yes |  |
+| n_candidate_sessions | integer | no |  |
+| is_external_source | boolean | no |  |
+| tenant_id | text | yes | FOREIGN KEY |
+| agent_id | text | yes |  |
+| release_version | text | yes |  |
+| agent_sk | integer | yes | FOREIGN KEY |
+| sandbox_profile_id | text | yes | FOREIGN KEY |
+| policy_version_applied | integer | yes | FOREIGN KEY |
+| event_time_utc | timestamp with time zone | no |  |
+| date_key | integer | yes | FOREIGN KEY |
+| time_key | integer | yes | FOREIGN KEY |
+| ingest_time_utc | timestamp with time zone | yes |  |
+| detected_at_raw | text | no |  |
+| source_system | text | no |  |
+| severity | text | no |  |
+| source_ip | text | no |  |
+| dst_host | text | yes |  |
+| dst_port | integer | yes |  |
+| technique_id | text | yes |  |
+| technique_name | text | yes |  |
+| rule | text | yes |  |
+| confidence | double precision | yes |  |
+| risk_indicators | text | yes |  |
+| quality_flags | text | yes |  |
+| source_file | text | no |  |
+| source_format | text | no |  |
+| source_line | bigint | no |  |
+
+
 `fact_rejected_record` columns are the M1 reject columns plus `ingest_channel` (batch | stream) and `rejected_at_utc`; `rejected_at_utc` changes every run and is excluded from the run-twice checksum.
 
 ## 3. Storage and catalogue
@@ -446,7 +553,7 @@ Every metric's denominator, population, late-event and null policy. Values and f
 The two unpriced-model agents are **ag_008 (tn_003) and ag_031 (tn_005)**: every turn of both runs on mdl_kst_nano_1, so both are 100% unpriced (DF 3), while tn_005's other agent is fully priced.
 
 ### Spark against the M1 evidence
-Metrics 3, 6 and 11 were first measured on the M1 data (the sections above), then recomputed in Spark from the warehouse. All values agree: 3a 2.17%, 6a 8.01%, 6b 1.41%, 6c 2.81%, 11a 4,055.11498 USD. The only digit-level difference is 11d (4,087.309522 vs 4,087.30957 in pandas): the warehouse stores each turn's cost rounded to 6 decimals (`NUMERIC(18,6)`), and Spark sums those rounded values. Metric 3b (egress) is pending fact_network_flow; the M1 data gives 7,458 / 42,308 = 17.63%.
+Metrics 3, 6 and 11 were first measured on the M1 data (the sections above), then recomputed in Spark from the warehouse. All values agree: 3a 2.17%, 6a 8.01%, 6b 1.41%, 6c 2.81%, 11a 4,055.11498 USD. The only digit-level difference is 11d (4,087.309522 vs 4,087.30957 in pandas): the warehouse stores each turn's cost rounded to 6 decimals (`NUMERIC(18,6)`), and Spark sums those rounded values. Metric 3b (egress) is computed in Spark from fact_network_flow: 7,458 / 42,308 = 17.63%, equal to the M1 evidence.
 
 Two further agreements, computed independently by different members: metric 3a's numerator (6,583 violating tool calls) equals the number of violations in DF 4's escalation chain (Ghaydaa), and metric 11b (32,484 turns without a cost) equals the count of non-null `cost_flag` in fact_prompt_turn (Ghaydaa's loader). Nehad's fact_network_flow takes `is_egress_violation` from the same M1 `policy.egress_violation`, and its 7,458 / 42,308 = 17.63% equals metric 3's M1 evidence.
 
