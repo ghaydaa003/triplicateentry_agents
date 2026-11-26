@@ -90,6 +90,36 @@ def predict(spark: SparkSession) -> DataFrame:
                                   | F.col("has_escalation_deny")))
 
 
+def read_frozen_predictions(spark: SparkSession, engine=None) -> DataFrame:
+    """The predictions STORED by main() (table detection_predictions), as Spark.
+
+    Scoring (metric 10, SQL 5) reads these stored rows, never a fresh call to
+    predict(): what gets scored is exactly what was frozen before the labels were
+    opened. Stops with a clear message if detection has not been run yet, or if
+    the stored rows were made by a different version of the rule.
+    """
+    import pandas as pd
+    from sqlalchemy import text
+    from kestrel.warehouse.load_facts import make_engine
+
+    engine = engine or make_engine()
+    try:
+        pdf = pd.read_sql(text("SELECT session_id, tenant_id, agent_type, is_rogue_predicted, "
+                               "rule_version FROM detection_predictions"), engine)
+    except Exception as exc:                       # noqa: BLE001 - table missing
+        raise RuntimeError("detection_predictions does not exist: run "
+                           "`python -m kestrel.spark.detection` first, before anything "
+                           "that scores the rule") from exc
+    versions = set(pdf["rule_version"].dropna())
+    if versions != {RULE_VERSION}:
+        raise RuntimeError(f"detection_predictions was made by {sorted(versions)}, not "
+                           f"{RULE_VERSION!r}: re-run `python -m kestrel.spark.detection`")
+    pdf["is_rogue_predicted"] = pdf["is_rogue_predicted"].astype(bool)
+    return spark.createDataFrame(pdf.drop(columns=["rule_version"]),
+                                 "session_id string, tenant_id string, agent_type string, "
+                                 "is_rogue_predicted boolean")
+
+
 def main(spark: SparkSession, *, persist: bool = True) -> DataFrame:
     """Compute and (by default) store the predictions as the named table
     detection_predictions, so the frozen output exists before any scoring."""

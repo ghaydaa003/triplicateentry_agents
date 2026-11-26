@@ -5,7 +5,8 @@ Team: **Ghaydaa** (Team Lead), **Mariam Hesham**, **Mariam Nehad**.
 Milestone 2 builds on the Milestone 1 cleaning module: contracts at every door, a PostgreSQL star
 schema, a live Kafka feed, and the analysis redone in Spark. `M1/` is finished and is not edited.
 
-> Status: setup skeleton (22 Nov). Each member fills in their own files on their own branch.
+> Status: complete (26 Nov). Sections 1, 4, 5, 6 and 7 below, in order, rebuild everything from a
+> clean clone: warehouse, storage, the ten Spark analyses, the eleven metrics, and the Kafka stream.
 
 ---
 
@@ -101,9 +102,19 @@ python scripts/build_warehouse.py
 ```
 
 It applies `ddl.sql`, loads the dimensions (including `dim_date`, `dim_time` and
-the source-file catalogue), loads the four activity facts, and exports the whole
-warehouse to Parquet for Spark. Every step is idempotent: run it again and the
-row counts do not move.
+the source-file catalogue), loads the four activity facts and the three security
+facts (`fact_network_flow`, `fact_sandbox_decision`, `fact_siem_alert`), and
+exports the whole warehouse to Parquet for Spark. Every step is idempotent: run
+it again and the row counts do not move.
+
+Expected on an empty database:
+
+| Step | Rows |
+|---|---|
+| 2/5 dimensions | 9 entries, ending `source_file_catalogue: 11` |
+| 3/5 activity facts | 100,000 / 407,462 / 319,361 / 13,591 |
+| 4/5 security facts | 42,308 / 183,477 / 3,754 |
+| 5/5 parquet for Spark | 1,070,151 rows |
 
 ---
 
@@ -129,22 +140,23 @@ Spark does not run on native Windows: it needs a Hadoop helper (`winutils.exe`
 and `hadoop.dll`) that pip does not ship, and reading a local file fails with
 `UnsatisfiedLinkError: NativeIO$Windows.access0`. Use the container.
 
+In WSL Ubuntu (or any Linux / macOS with Java 17+), the same commands also run
+directly as `python -m ...` from the activated `.venv`.
+
+**Run `detection` first.** It freezes the session predictions into the warehouse
+(table `detection_predictions`), and metric 10 and `analyses_nehad` (SQL 5) read
+those frozen rows rather than recomputing the rule; they stop with a clear
+message if the table is missing. Scoring a rule against predictions made by the
+same call would not be a measurement.
+
 ```bash
 docker compose --profile spark build spark
+docker compose --profile spark run --rm spark python -m kestrel.spark.detection
 docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_df
 docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_sql
 docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_hesham
 docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_nehad
 docker compose --profile spark run --rm spark python scripts/explain_plan.py
-```
-
-`detection` must run before anything that scores it: it freezes the session
-predictions into the warehouse, and metric 10 and `analyses_nehad` read those
-frozen rows rather than recomputing the rule. Scoring a rule against
-predictions made by the same call would not be a measurement.
-
-```bash
-docker compose --profile spark run --rm spark python -m kestrel.spark.detection
 docker compose --profile spark run --rm spark python scripts/write_metrics_doc.py
 ```
 
@@ -156,3 +168,36 @@ docker compose --profile spark run --rm spark python -m kestrel.spark.metrics
 docker compose --profile spark run --rm spark python -m kestrel.spark.metrics_hesham
 docker compose --profile spark run --rm spark python -m kestrel.spark.metrics_nehad
 ```
+
+---
+
+## 7. The Kafka stream
+
+Needs the containers up (section 1); the topics already exist (`kafka-init`). Full
+write-up: `docs/streaming.md`.
+
+```bash
+python -m kestrel.stream.producer                  # ~3 min: 9,574 records + EOS, keyed by session_id
+python -m kestrel.stream.consumer --fresh          # validate, dedup, route, commit after write
+```
+
+Expected: `read 9,574 records | accepted 8,929 | rejected 645 | EOS seen: True`.
+Accepted rows land in `stream_curated_event`, rejects in `fact_rejected_record`
+(`ingest_channel = 'stream'`), each with exactly one reason.
+
+**Late-start test** (the producer has already finished):
+```bash
+python -m kestrel.stream.consumer --group late-earliest --offset-reset earliest --fresh --idle-timeout 20
+python -m kestrel.stream.consumer --group late-latest   --offset-reset latest   --idle-timeout 20
+python -m kestrel.stream.consumer --group late-earliest --offset-reset earliest --idle-timeout 20
+```
+Reads 9,574, then 0, then 0: a committed offset wins over `auto_offset_reset`.
+
+**Bonus (+2): 60 s watermark and one-minute tenant windows:**
+```bash
+python -m kestrel.stream.consumer --group bonus-watermark --fresh --watermark --idle-timeout 20
+```
+Catches the late records (77 in our run; the exact count depends on how far apart the
+three partitions are read) and writes the windows to `stream_tenant_minute`.
+
+`docker compose down -v` empties Kafka as well: run the producer again after it.
