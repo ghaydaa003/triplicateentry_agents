@@ -41,8 +41,23 @@ __all__ = [
     "daily_session_volume_and_violation_rate",
     "duration_percentiles_by_agent_type_and_hour_band",
     "session_escalation_chain",
+    "session_escalation_chain_without_windows",
+    "CHAIN_COMPARED_COLUMNS",
     "run_lead",
 ]
+
+# The columns the window and non-window versions of DF 4 must agree on, row for
+# row. Everything else either comes straight off the source rows unchanged
+# (tool_id, status) or is a label, so a disagreement could only appear in one of
+# these. tests/test_window_matches_non_window.py asserts it.
+CHAIN_COMPARED_COLUMNS = [
+    "session_id", "event_id", "violation_seq", "violations_in_session",
+    "seconds_since_prev", "seconds_since_first", "seconds_since_session_start",
+    "risk_rank", "is_escalation", "max_risk_rank_so_far",
+]
+# prev_risk_rank is intentionally absent: neither version returns it. It is an
+# intermediate both of them compute and then fold into is_escalation, which IS
+# compared, so a disagreement about the previous row still fails the check.
 
 # dim_tool.risk_tier is a string; an escalation is a *rise* in tier, so it
 # needs an order. Anything unexpected sorts below 'low' rather than crashing.
@@ -284,6 +299,137 @@ def session_escalation_chain(spark: SparkSession) -> DataFrame:
                     F.when(F.col("prev_risk_rank").isNull(), F.lit(False))
                      .otherwise(F.col("risk_rank") > F.col("prev_risk_rank")))
         .withColumn("max_risk_rank_so_far", F.max("risk_rank").over(running))
+        .select(
+            "session_id", "tenant_id", "agent_id", "release_version",
+            "violation_seq", "violations_in_session", "event_id",
+            "event_time_utc", "seconds_since_prev", "seconds_since_first",
+            "seconds_since_session_start",
+            "tool_id", "tool_version", "tool_name", "tool_category",
+            "risk_tier", "risk_rank", "is_escalation", "max_risk_rank_so_far",
+            "status", "error_class", "retry_number", "target_resource",
+            "bytes_out", "policy_version_applied", "risk_indicators",
+            "session_terminal_event",
+        )
+        .orderBy("session_id", "violation_seq")
+    )
+
+
+def session_escalation_chain_without_windows(spark: SparkSession) -> DataFrame:
+    """DF 4 again, computed with no window functions at all. Bonus (+1).
+
+    The brief asks for one analysis done with a window function and shown to
+    match a version written without one. DF 4 is the analysis Appendix C marks
+    "(window)", and this is that check.
+
+    It is worth doing for a reason beyond the mark. The four windowed columns in
+    `session_escalation_chain` are the kind of thing that goes wrong silently:
+    a `lag` that reaches across a session boundary because the partition key was
+    wrong, an off-by-one in `row_number`, a tie ordered differently on each run.
+    None of those raise; they just produce plausible numbers. Computing the same
+    answer by a route with nothing in common is how you find out.
+
+    Nothing here imports Window. Each windowed column is rebuilt from joins and
+    group-bys instead:
+
+        violation_seq            count of predecessors: self-join on session_id
+                                 keeping rows at or before this one, then count
+        violations_in_session    groupBy(session_id).count()
+        seconds_since_prev       join to the row at violation_seq - 1
+        seconds_since_first      join to the row at violation_seq = 1
+        prev_risk_rank           from that same seq - 1 row
+        max_risk_rank_so_far     self-join again, max over the predecessors
+
+    "At or before this one" is the same two-part ordering the window version
+    uses - event_time_utc, then source_line to break a tie. It has to be, or the
+    two would disagree on tied rows for a reason that is not a bug. There happen
+    to be no ties in this dataset (checked: zero sessions have two violations
+    sharing an event_time), so the tiebreak is insurance rather than load
+    bearing, but leaving it out would make the comparison weaker than it looks.
+
+    The self-join is affordable here because it is bounded by what one session
+    can hold: 6,583 violating calls over 3,315 sessions, and the busiest session
+    has 7. The join is within session_id, so it compares at most 7 x 7 rows per
+    session, not 6,583 x 6,583. On a dataset where one session held thousands of
+    violations this version would be the wrong tool, which is the honest reason
+    the window version is the one that ships.
+    """
+    calls = read_table(spark, "fact_tool_call")
+    tools = read_table(spark, "dim_tool").select(
+        "tool_id", "tool_version", "tool_name", "tool_category", "risk_tier")
+    sessions = read_table(spark, "fact_session").select(
+        "session_id", "tenant_id", "agent_id", "release_version",
+        F.col("start_time_utc").alias("session_start_utc"),
+        F.col("terminal_event_type").alias("session_terminal_event"))
+
+    violations = (
+        calls.filter(F.col("is_policy_violation"))
+        .select("event_id", "session_id", "event_time_utc", "source_line",
+                "tool_id", "tool_version", "status", "error_class",
+                "target_resource", "retry_number", "bytes_out",
+                "policy_version_applied", "risk_indicators")
+        .join(F.broadcast(tools), on=["tool_id", "tool_version"], how="left")
+        .join(F.broadcast(sessions), on="session_id", how="left")
+        .withColumn("risk_rank", F.coalesce(_lookup(RISK_RANK)[F.col("risk_tier")], F.lit(0)))
+        .withColumn("ts", F.col("event_time_utc").cast("double"))
+    )
+
+    left = violations.alias("a")
+    right = violations.select(
+        F.col("session_id").alias("b_session"),
+        F.col("event_time_utc").alias("b_time"),
+        F.col("source_line").alias("b_line"),
+        F.col("risk_rank").alias("b_rank"))
+
+    # "b is at or before a", spelled out: earlier in time, or the same instant
+    # and not a later line.
+    at_or_before = (
+        (F.col("b_session") == F.col("a.session_id"))
+        & ((F.col("b_time") < F.col("a.event_time_utc"))
+           | ((F.col("b_time") == F.col("a.event_time_utc"))
+              & (F.col("b_line") <= F.col("a.source_line")))))
+
+    ranked = (
+        left.join(right, at_or_before, how="inner")
+        .groupBy("a.event_id")
+        .agg(F.count(F.lit(1)).alias("violation_seq"),
+             F.max("b_rank").alias("max_risk_rank_so_far"))
+        .withColumnRenamed("event_id", "r_event_id")
+    )
+
+    totals = violations.groupBy("session_id").agg(
+        F.count(F.lit(1)).alias("violations_in_session"))
+
+    chain = (
+        violations
+        .join(ranked, violations["event_id"] == ranked["r_event_id"], how="inner")
+        .drop("r_event_id")
+        .join(totals, on="session_id", how="inner")
+    )
+
+    # the row one step earlier in the same session, and the session's first row
+    previous = chain.select(
+        F.col("session_id").alias("p_session"),
+        (F.col("violation_seq") + 1).alias("p_next_seq"),
+        F.col("ts").alias("p_ts"),
+        F.col("risk_rank").alias("p_rank"))
+    first = chain.filter(F.col("violation_seq") == 1).select(
+        F.col("session_id").alias("f_session"),
+        F.col("ts").alias("f_ts"))
+
+    return (
+        chain
+        .join(previous,
+              (chain["session_id"] == F.col("p_session"))
+              & (chain["violation_seq"] == F.col("p_next_seq")), how="left")
+        .join(F.broadcast(first), chain["session_id"] == F.col("f_session"), how="left")
+        .withColumn("seconds_since_prev", F.round(F.col("ts") - F.col("p_ts"), 3))
+        .withColumn("seconds_since_first", F.round(F.col("ts") - F.col("f_ts"), 3))
+        .withColumn("seconds_since_session_start",
+                    F.round(F.col("ts") - F.col("session_start_utc").cast("double"), 3))
+        .withColumn("prev_risk_rank", F.col("p_rank"))
+        .withColumn("is_escalation",
+                    F.when(F.col("prev_risk_rank").isNull(), F.lit(False))
+                     .otherwise(F.col("risk_rank") > F.col("prev_risk_rank")))
         .select(
             "session_id", "tenant_id", "agent_id", "release_version",
             "violation_seq", "violations_in_session", "event_id",

@@ -83,6 +83,7 @@ To start from empty (database and topics): `docker compose down -v` then `docker
 | `kestrel/warehouse/load_security_facts.py` | Network-flow, sandbox-decision, SIEM-alert facts | Mariam Nehad |
 | `kestrel/storage/` | Partitioned Parquet, CSV benchmark, DuckDB policy flatten (`duckdb_policies.py`), DuckDB lake queries (`duckdb_queries.py` + `.sql`), source catalogue | Mariam Hesham |
 | `kestrel/stream/` | Kafka producer and consumer (+ bonus windows) | Mariam Nehad |
+| `docs/bonus_window_check.md` | Bonus (+1): DF 4's window version checked against a non-window version | Ghaydaa |
 | `kestrel/spark/` | Ten analyses, eleven metrics, explain() notes | all three |
 | `tests/` | Broken-input demo, run-twice idempotency test, no-free-text-on-stream test | Ghaydaa / Nehad |
 
