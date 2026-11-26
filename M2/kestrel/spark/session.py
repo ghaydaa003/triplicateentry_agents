@@ -42,6 +42,10 @@ WAREHOUSE_PARQUET = M2_DIR / "data" / "warehouse_parquet"
 WAREHOUSE_TABLES = [
     "dim_tenant", "dim_agent", "dim_tool", "dim_policy", "dim_date", "dim_time",
     "fact_session", "fact_prompt_turn", "fact_tool_call", "fact_rejected_record",
+    # Mariam Nehad's security facts. metrics_hesham's 3b and metrics' 7a both
+    # look for fact_network_flow and report "pending" until it is exported, so
+    # leaving it out of this list would quietly keep two metrics blank.
+    "fact_network_flow", "fact_sandbox_decision", "fact_siem_alert",
 ]
 
 _SPARK = None

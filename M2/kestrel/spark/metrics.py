@@ -426,6 +426,17 @@ def metric_9_rejected_and_late(spark: SparkSession) -> list[dict]:
         "agents.csv": read_table(spark, "dim_agent").count(),
         "tools.csv": read_table(spark, "dim_tool").count(),
     }
+    # The three security sources, once Mariam Nehad's facts are loaded and
+    # exported. Each of those facts is one row per accepted source record, so
+    # the fact's row count IS the accepted count. Before they exist these
+    # sources fall through to the "pending" branch below rather than
+    # reporting a rate with no denominator.
+    for source, table in (("network_flows.csv", "fact_network_flow"),
+                          ("sandbox_audit.log", "fact_sandbox_decision"),
+                          ("siem_alerts.json", "fact_siem_alert")):
+        frame = _table_or_none(spark, table)
+        if frame is not None:
+            accepted_by_source[source] = frame.count()
     rejected_policy = (
         "Rejected / received, per source file. Received is not a stored quantity: it is "
         "reconstructed as accepted + rejected. For agent_activity.parquet the accepted side is "
