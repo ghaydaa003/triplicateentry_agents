@@ -258,8 +258,9 @@ def load_dimensions(engine=None, raw_dir=None) -> dict:
     written = {name: upsert(engine, name, df, DIM_KEYS[name]) for name, df in tables}
     for bridge in ("policy_tool_allow", "policy_egress_allow"):
         written[bridge] = replace_bridge(engine, bridge, policies[bridge])
-        earliest, latest = event_time_range(raw)
+    earliest, latest = event_time_range(raw)
     written["dim_date"] = upsert(engine, "dim_date", build_dim_date(earliest, latest), DIM_KEYS["dim_date"])
     written["dim_time"] = upsert(engine, "dim_time", build_dim_time(), DIM_KEYS["dim_time"])
     written["source_file_catalogue"] = load_catalogue(engine, raw)
     return written
+
