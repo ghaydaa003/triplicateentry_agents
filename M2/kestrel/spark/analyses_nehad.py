@@ -168,17 +168,18 @@ ORDER BY cut, grp
 def detection_by_tenant_and_agent_type(spark: SparkSession) -> DataFrame:
     """SQL 5. Metric 10 cut two ways: by tenant and by agent type.
 
-    Same freeze-then-score discipline as metric 10: the predictions come from
-    the frozen rule in detection.py, which never sees the labels; the labels
-    enter only here, joined in afterwards to score. Denominator: labelled
+    Same freeze-then-score discipline as metric 10: the predictions are the rows
+    stored by `python -m kestrel.spark.detection` (detection_predictions), made
+    by a rule that never sees the labels; the labels enter only here, joined in
+    afterwards to score. Denominator: labelled
     sessions only. precision / recall are NULL (undefined) for a group where
     the rule predicted nothing / nobody is rogue, never 0. Positive =
     confirmed_rogue; the *_lenient columns also count suspicious.
     """
-    from kestrel.spark.detection import predict
+    from kestrel.spark.detection import read_frozen_predictions
     from kestrel.spark.labels import read_labels
 
-    predict(spark).createOrReplaceTempView("detection_prediction")
+    read_frozen_predictions(spark).createOrReplaceTempView("detection_prediction")
     read_labels(spark).createOrReplaceTempView("incident_label")
     return spark.sql(SQL5)
 

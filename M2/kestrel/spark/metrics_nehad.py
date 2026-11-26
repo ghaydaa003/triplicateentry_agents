@@ -91,10 +91,11 @@ def metric_8b_correlation_coverage(spark: SparkSession) -> list[dict]:
 # ----------------------------------------------------------------- Metric 10
 def metric_10_detection(spark: SparkSession) -> list[dict]:
     """Precision and recall of the FROZEN rule, scored once against the labels."""
-    from kestrel.spark.detection import RULE_VERSION, predict
+    from kestrel.spark.detection import RULE_VERSION, read_frozen_predictions
     from kestrel.spark.labels import confusion, precision_recall, read_labels
 
-    pred = predict(spark).select("session_id", "is_rogue_predicted")
+    # the rows stored by `python -m kestrel.spark.detection`, not a fresh run of the rule
+    pred = read_frozen_predictions(spark).select("session_id", "is_rogue_predicted")
     labels = read_labels(spark)
     rows = []
     for positive, mark, what in (("strict", "", "confirmed_rogue"),
@@ -106,7 +107,8 @@ def metric_10_detection(spark: SparkSession) -> list[dict]:
             f"Rule {RULE_VERSION} (kestrel/spark/detection.py): injection indicator AND (tool "
             "violation OR egress violation OR denied escalation-class action), every signal judged "
             "against the policy version in force at event_time. Built and frozen from features "
-            "only; incident_labels.csv is read once, afterwards, to score. Positive = "
+            "only, its output stored in detection_predictions before the labels were opened; "
+            "those stored rows are what is scored, against incident_labels.csv. Positive = "
             f"{what}. Denominator: labelled sessions only ({scored_n:,} that are in fact_session; "
             f"{m['not_predictable']:,} labelled sessions are not in the warehouse and cannot be "
             "predicted) - precision and recall are undefined for unlabelled sessions. "

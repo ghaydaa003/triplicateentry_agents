@@ -47,7 +47,10 @@ fires a signal; only TRUE does.
 1. The rule was written from the warehouse features only.
 2. It was run and its output stored (`detection_predictions`, with the rule version on every row)
    **before** `incident_labels.csv` was opened.
-3. The labels were then read once, by `labels.py`, to score.
+3. The labels were then read once, by `labels.py`, to score. Metric 10 and SQL 5 score **the stored
+   rows** (`detection.read_frozen_predictions`), not a fresh run of the rule, so what is scored is
+   exactly what was frozen. They stop with a clear message if `detection` has not been run, or if the
+   stored rows were made by a different rule version.
 4. The rule was not changed after scoring.
 
 `tests/test_detection_rule.py` fails if `detection.py` ever imports the label reader, reads a CSV,
