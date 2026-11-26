@@ -133,7 +133,25 @@ docker compose --profile spark build spark
 docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_df
 docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_sql
 docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_hesham
+docker compose --profile spark run --rm spark python -m kestrel.spark.analyses_nehad
+docker compose --profile spark run --rm spark python scripts/explain_plan.py
+```
+
+`detection` must run before anything that scores it: it freezes the session
+predictions into the warehouse, and metric 10 and `analyses_nehad` read those
+frozen rows rather than recomputing the rule. Scoring a rule against
+predictions made by the same call would not be a measurement.
+
+```bash
+docker compose --profile spark run --rm spark python -m kestrel.spark.detection
+docker compose --profile spark run --rm spark python scripts/write_metrics_doc.py
+```
+
+`write_metrics_doc.py` builds `docs/metrics.md` from all three metric modules
+at once, so there is no need to run `metrics`, `metrics_hesham` or
+`metrics_nehad` separately unless you want one owner's rows on their own.
+```bash
 docker compose --profile spark run --rm spark python -m kestrel.spark.metrics
 docker compose --profile spark run --rm spark python -m kestrel.spark.metrics_hesham
-docker compose --profile spark run --rm spark python scripts/explain_plan.py
+docker compose --profile spark run --rm spark python -m kestrel.spark.metrics_nehad
 ```

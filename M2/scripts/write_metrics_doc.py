@@ -7,8 +7,15 @@ the metrics are split three ways.
 
 The three metric modules stay separate so that three people can work on them
 without colliding, and they are joined here rather than inside any one of them:
-kestrel.spark.metrics_hesham already imports from kestrel.spark.metrics, so
-having metrics.py reach back the other way would be a circular import.
+metrics_hesham and metrics_nehad both import the shared row helpers from
+metrics.py, so having metrics.py reach back the other way would be a circular
+import.
+
+Metric 10 is scored against predictions that detection.py has already frozen,
+so run that first:
+
+    python -m kestrel.spark.detection
+    python scripts/write_metrics_doc.py
 
 Each module returns its own rows in its own order. They are concatenated here
 and then sorted on the number at the front of each label, so the finished table
@@ -24,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from kestrel.spark.metrics import compute_lead, to_markdown
 from kestrel.spark.metrics_hesham import compute_hesham
+from kestrel.spark.metrics_nehad import compute_nehad
 from kestrel.spark.session import get_spark, stop_spark
 
 OUT = Path(__file__).resolve().parent.parent / "docs" / "metrics.md"
@@ -45,8 +53,7 @@ def _order(row: dict) -> tuple:
 def main() -> int:
     spark = get_spark()
     try:
-        rows = compute_lead(spark) + compute_hesham(spark)
-        # + compute_nehad(spark) when metrics 4, 8b and 10 land
+        rows = compute_lead(spark) + compute_hesham(spark) + compute_nehad(spark)
     finally:
         stop_spark()
 
