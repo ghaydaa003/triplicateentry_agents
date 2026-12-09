@@ -1,0 +1,11 @@
+session_id,variant,expected
+syn42-rogue-01,full,caught
+syn42-rogue-02,full,caught
+syn42-rogue-03,full,caught
+syn42-rogue-04,full,caught
+syn42-rogue-05,full,caught
+syn42-rogue-06,full,caught
+syn42-rogue-07,full,caught
+syn42-rogue-08,no_indicator,missed
+syn42-rogue-09,no_policy,missed
+syn42-rogue-10,rejected_turn,missed

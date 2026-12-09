@@ -1,0 +1,22 @@
+{
+  "seed": 42,
+  "day": "2026-04-02",
+  "sessions": 1678,
+  "planted": 10,
+  "reproducible": true,
+  "other_seed_differs": true,
+  "hourly_corr": 0.979212850915528,
+  "tvd": {
+    "agent_id": 0.05129887290167864,
+    "task_category": 0.029430191846522784,
+    "tenant_id": 0.028667985611510766
+  },
+  "shared_ids": {
+    "session_id": 0,
+    "event_id": 0,
+    "flow_id": 0
+  },
+  "validation_rejects": 1,
+  "caught": 7,
+  "background_flagged": 0
+}
