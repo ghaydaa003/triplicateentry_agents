@@ -39,6 +39,11 @@ x-airflow-common: &airflow-common
     - ./tests:/opt/kestrel/tests
     - ./sql:/opt/kestrel/sql
     - ./data:/opt/kestrel/data
+    # scripts/write_metrics_doc.py writes docs/metrics.md, and the evidence
+    # files land under docs/evidence. Without this mount the directory does
+    # not exist in the container and the metrics task fails on its last line,
+    # after doing all the work.
+    - ./docs:/opt/kestrel/docs
     - ./run_pipeline.py:/opt/kestrel/run_pipeline.py
     - ./pytest.ini:/opt/kestrel/pytest.ini
     # kestrel/common.py sets M1_CURATED_DIR = <package parent>/../M1/data/curated,

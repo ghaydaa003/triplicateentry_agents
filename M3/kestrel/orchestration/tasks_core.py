@@ -308,10 +308,20 @@ def checks() -> None:
     with engine.begin() as conn:
         for table in CHECKED_TABLES:
             n, h = _fingerprint(engine, table)
+            # Upsert, not insert. The primary key is (run_id, table_name,
+            # try_number), so a second run under the same id - which is what
+            # every manual `cli checks` does, since run_id defaults to
+            # "manual" - would fail on a duplicate key. A task that breaks
+            # when it is run again is not idempotent, and idempotence is the
+            # thing this very task exists to prove.
             conn.execute(
                 text("INSERT INTO run_checks "
                      "(run_id, table_name, row_count, checksum, try_number) "
-                     "VALUES (:r, :t, :n, :h, :a)"),
+                     "VALUES (:r, :t, :n, :h, :a) "
+                     "ON CONFLICT (run_id, table_name, try_number) DO UPDATE "
+                     "SET row_count = EXCLUDED.row_count, "
+                     "    checksum = EXCLUDED.checksum, "
+                     "    recorded_at = now()"),
                 {"r": run_id, "t": table, "n": n, "h": h, "a": try_number})
             print(f"  {table:24s} {n:>10,} rows  {h[:12]}")
 
