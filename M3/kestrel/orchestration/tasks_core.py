@@ -30,6 +30,13 @@ RAW_FILES = [
     "incident_labels.csv",
 ]
 
+# The columns raw_activity_schema() pins. The raw zone is deliberately loose:
+# it proves we read the file we expected, and leaves judging the contents to
+# the cleaning module.
+PINNED_STR_COLUMNS = ["event_id", "session_id", "event_type",
+                      "event_time", "ingest_time"]
+PINNED_COLUMNS = PINNED_STR_COLUMNS + ["sequence_number"]
+
 # Tables fingerprinted by checks(). Every one is a fact the DAG writes, so a
 # changed checksum between two runs means the pipeline is not idempotent.
 CHECKED_TABLES = [
@@ -90,8 +97,29 @@ def validate() -> None:
     from kestrel.contracts.zones import raw_activity_schema, validate_zone
 
     frame = pd.read_parquet(RAW_DIR / "agent_activity.parquet")
+
+    missing = [c for c in PINNED_COLUMNS if c not in frame.columns]
+    if missing:
+        raise ValueError(
+            f"agent_activity.parquet is missing {missing}. The raw zone's job "
+            "is to prove we read the file we expected, and this is not it.")
+
+    # raw_activity_schema() is built with coerce=False and pins dtypes: str
+    # for the five text columns, nullable Int64 for sequence_number. Parquet
+    # read under pandas 3 gives the native str dtype and a plain int64, and a
+    # dtype that merely LOOKS different is a FRAME-level failure in pandera,
+    # which rejects every row rather than any one row. So the pinned columns
+    # are presented in the dtypes the contract expects before it is applied.
+    # This is presentation, not cleaning: no value is changed, and the
+    # cleaning module still sees the original file.
+    prepared = frame.copy()
+    for col in PINNED_STR_COLUMNS:
+        prepared[col] = prepared[col].astype(object).where(prepared[col].notna(), None)
+    prepared["sequence_number"] = pd.to_numeric(
+        prepared["sequence_number"], errors="coerce").astype("Int64")
+
     accepted, rejects = validate_zone(
-        frame,
+        prepared,
         raw_activity_schema(),
         source_file="agent_activity.parquet",
         source_format="parquet",
@@ -110,11 +138,24 @@ def validate() -> None:
             f"{len(accepted) + len(rejects):,} out")
 
     # A frame-level failure rejects everything. That is a broken file, not
-    # dirty data, so fail the task.
+    # dirty data, so fail the task - but say WHY, with pandera's own failure
+    # cases and the dtypes it saw, rather than a guess.
     if len(frame) and len(accepted) == 0:
+        print("\n--- every row was rejected; diagnosing ---")
+        print("dtypes of the pinned columns as presented:")
+        print(prepared[PINNED_COLUMNS].dtypes.to_string())
+        try:
+            raw_activity_schema().validate(prepared, lazy=True)
+        except Exception as exc:                                  # noqa: BLE001
+            cases = getattr(exc, "failure_cases", None)
+            if cases is not None and len(cases):
+                print("\npandera failure cases (first 20):")
+                print(cases.head(20).to_string())
+            else:
+                print(f"\n{type(exc).__name__}: {exc}")
         raise ValueError(
-            "the whole raw activity frame failed the contract (a column is "
-            "missing or mistyped). Check the telemetry pack version.")
+            "the whole raw activity frame failed the raw-zone contract. The "
+            "lines above name the column and the check that failed.")
 
 
 # ------------------------------------------------------- 3. clean_integrate

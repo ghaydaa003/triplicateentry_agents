@@ -115,7 +115,21 @@ services:
     volumes: ["./sql:/sql:ro"]
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - psql -h postgres -U kestrel -d kestrel -v ON_ERROR_STOP=1 -f /sql/m3_tables.sql
+      - |
+        set -e
+        PSQL="psql -h postgres -U kestrel -d kestrel -v ON_ERROR_STOP=1"
+        $$PSQL -f /sql/m3_tables.sql
+        # Nehad owns sql/readonly_role.sql (the kestrel_ro role the dashboard
+        # and the MCP server connect as). Applied here so a clean clone gets
+        # the role automatically. Guarded with -f because the file does not
+        # exist yet: without the guard this service fails and takes the whole
+        # `docker compose up` with it.
+        if [ -f /sql/readonly_role.sql ]; then
+          echo "applying readonly_role.sql"
+          $$PSQL -f /sql/readonly_role.sql
+        else
+          echo "sql/readonly_role.sql not present yet - skipping"
+        fi
 
   # ------------------------------------------------------------- M3: Airflow
   airflow-db:
