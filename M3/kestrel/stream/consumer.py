@@ -415,7 +415,7 @@ def to_wire(decision: dict) -> tuple[str | None, bytes]:
 
 
 def run(group: str, offset_reset: str, idle_timeout_s: int, fresh: bool,
-        watermark: bool = False) -> None:
+        watermark: bool = False) -> dict:
     from kafka import KafkaConsumer, KafkaProducer, TopicPartition
     from kafka.structs import OffsetAndMetadata
 
@@ -510,6 +510,11 @@ def run(group: str, offset_reset: str, idle_timeout_s: int, fresh: bool,
         assert read == counts["accepted"] + rejected + skipped, "records lost or doubled!"
     consumer.close()
     producer.close()
+    # M3: return the run's numbers so the Airflow task can check EOS and log them
+    return {"group": group, "read": read, "skipped": skipped,
+            "accepted": counts["accepted"], "rejected": rejected,
+            "by_reason": {k: v for k, v in counts.items() if k != "accepted"},
+            "eos_seen": eos_targets is not None}
 
 
 def main() -> None:
