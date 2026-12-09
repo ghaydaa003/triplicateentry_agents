@@ -251,16 +251,52 @@ def metrics() -> None:
 
 
 # ---------------------------------------------------------------- 6. checks
-def _fingerprint(engine, table: str) -> tuple[int, str]:
-    """Row count plus an order-independent checksum of every row.
+# Columns that record WHEN a row was written, not what it says. They are
+# expected to move between loads and must stay out of the fingerprint, or an
+# idempotent loader looks broken. In this schema that is exactly one column:
+# fact_rejected_record.rejected_at_utc, which is TIMESTAMPTZ NOT NULL DEFAULT
+# now(); since upsert() uses ON CONFLICT DO UPDATE, a second load rewrites it.
+# The rest are listed so a column added later is handled without a code change.
+AUDIT_COLUMNS = {"rejected_at_utc", "loaded_at", "ingested_at",
+                 "recorded_at", "created_at", "updated_at"}
 
-    The same fingerprint tests/test_idempotency.py uses, but ordered by the
-    row hash instead of a named key, so one query works for every table.
+
+def _data_columns(engine, table: str) -> list[str]:
+    """Every column of the table except the audit timestamps."""
+    from sqlalchemy import text
+    sql = text("SELECT column_name FROM information_schema.columns "
+               "WHERE table_schema = 'public' AND table_name = :t "
+               "ORDER BY ordinal_position")
+    with engine.connect() as conn:
+        names = [r[0] for r in conn.execute(sql, {"t": table})]
+    if not names:
+        raise RuntimeError(f"table {table} has no columns - does it exist?")
+    return [c for c in names if c not in AUDIT_COLUMNS]
+
+
+def _audit_seen(engine, table: str) -> list[str]:
+    """Which audit columns this table actually has, for the printed note."""
+    from sqlalchemy import text
+    sql = text("SELECT column_name FROM information_schema.columns "
+               "WHERE table_schema = 'public' AND table_name = :t")
+    with engine.connect() as conn:
+        return [r[0] for r in conn.execute(sql, {"t": table})]
+
+
+def _fingerprint(engine, table: str) -> tuple[int, str]:
+    """Row count plus an order-independent checksum of the table's DATA.
+
+    The same idea as tests/test_idempotency.py, with two differences: it is
+    ordered by the row hash rather than a named key, so one query serves every
+    table, and it is taken over the data columns only, so a load-audit
+    timestamp cannot make an idempotent loader look like it changed something.
     """
     from sqlalchemy import text
+    cols = _data_columns(engine, table)
+    row_expr = "ROW(" + ", ".join(f't."{c}"' for c in cols) + ")::text"
     sql = text(f"SELECT count(*) AS n, "
-               f"md5(string_agg(md5(t::text), '' ORDER BY md5(t::text))) AS h "
-               f"FROM {table} t")
+               f"md5(string_agg(md5({row_expr}), '' ORDER BY md5({row_expr}))) AS h "
+               f'FROM "{table}" t')
     with engine.connect() as conn:
         row = conn.execute(sql).one()
     return int(row.n), (row.h or "")
@@ -323,7 +359,10 @@ def checks() -> None:
                      "    checksum = EXCLUDED.checksum, "
                      "    recorded_at = now()"),
                 {"r": run_id, "t": table, "n": n, "h": h, "a": try_number})
-            print(f"  {table:24s} {n:>10,} rows  {h[:12]}")
+            skipped = sorted(AUDIT_COLUMNS.intersection(
+                c for c in _audit_seen(engine, table)))
+            note = f"   (audit column excluded: {', '.join(skipped)})" if skipped else ""
+            print(f"  {table:24s} {n:>10,} rows  {h[:12]}{note}")
 
     print(f"checks: {len(CHECKED_TABLES)} tables fingerprinted into run_checks "
           f"for run {run_id}, try {try_number}")

@@ -33,6 +33,10 @@ x-airflow-common: &airflow-common
   volumes:
     # The DAG file, where Airflow looks for it.
     - ./dags:/opt/airflow/dags
+    # Task logs on the host, so the fail-and-retry evidence can be copied out
+    # as text rather than screenshotted. Gitignored; the two files that are
+    # evidence get copied into docs/evidence/fail_and_retry/ by hand.
+    - ./logs:/opt/airflow/logs
     # The pipeline, mounted rather than copied, so edits need no rebuild.
     - ./kestrel:/opt/kestrel/kestrel
     - ./scripts:/opt/kestrel/scripts

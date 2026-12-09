@@ -1,0 +1,102 @@
+[2026-12-09T15:52:53.405+0000] {local_task_job_runner.py:123} INFO - ::group::Pre task execution logs
+[2026-12-09T15:52:53.442+0000] {taskinstance.py:2614} INFO - Dependencies all met for dep_context=non-requeueable deps ti=<TaskInstance: kestrel_pipeline.warehouse_load manual__2026-12-09T15:52:03.711333+00:00 [queued]>
+[2026-12-09T15:52:53.456+0000] {taskinstance.py:2614} INFO - Dependencies all met for dep_context=requeueable deps ti=<TaskInstance: kestrel_pipeline.warehouse_load manual__2026-12-09T15:52:03.711333+00:00 [queued]>
+[2026-12-09T15:52:53.458+0000] {taskinstance.py:2867} INFO - Starting attempt 1 of 3
+[2026-12-09T15:52:53.475+0000] {taskinstance.py:2890} INFO - Executing <Task(BashOperator): warehouse_load> on 2026-12-09 15:52:03.711333+00:00
+[2026-12-09T15:52:53.481+0000] {standard_task_runner.py:72} INFO - Started process 379 to run task
+[2026-12-09T15:52:53.484+0000] {standard_task_runner.py:104} INFO - Running: ['***', 'tasks', 'run', 'kestrel_pipeline', 'warehouse_load', 'manual__2026-12-09T15:52:03.711333+00:00', '--job-id', '18', '--raw', '--subdir', 'DAGS_FOLDER/kestrel_pipeline.py', '--cfg-path', '/tmp/tmp5osmujo5']
+[2026-12-09T15:52:53.487+0000] {standard_task_runner.py:105} INFO - Job 18: Subtask warehouse_load
+[2026-12-09T15:52:53.535+0000] {task_command.py:467} INFO - Running <TaskInstance: kestrel_pipeline.warehouse_load manual__2026-12-09T15:52:03.711333+00:00 [running]> on host 45a54bc7a2b5
+[2026-12-09T15:52:53.682+0000] {taskinstance.py:3134} INFO - Exporting env vars: AIRFLOW_CTX_DAG_OWNER='ghaydaa' AIRFLOW_CTX_DAG_ID='kestrel_pipeline' AIRFLOW_CTX_TASK_ID='warehouse_load' AIRFLOW_CTX_EXECUTION_DATE='2026-12-09T15:52:03.711333+00:00' AIRFLOW_CTX_TRY_NUMBER='1' AIRFLOW_CTX_DAG_RUN_ID='manual__2026-12-09T15:52:03.711333+00:00'
+[2026-12-09T15:52:53.687+0000] {taskinstance.py:732} INFO - ::endgroup::
+[2026-12-09T15:52:53.708+0000] {subprocess.py:78} INFO - Tmp dir root location: /tmp
+[2026-12-09T15:52:53.715+0000] {subprocess.py:88} INFO - Running command: ['/usr/bin/bash', '-c', '/opt/kestrel-venv/bin/python -m kestrel.orchestration.cli warehouse_load']
+[2026-12-09T15:52:53.731+0000] {subprocess.py:99} INFO - Output:
+[2026-12-09T15:52:54.243+0000] {subprocess.py:106} INFO - [warehouse_load] start  (tasks_core.warehouse_load)
+[2026-12-09T15:52:54.244+0000] {subprocess.py:106} INFO - Traceback (most recent call last):
+[2026-12-09T15:52:54.246+0000] {subprocess.py:106} INFO -   File "<frozen runpy>", line 198, in _run_module_as_main
+[2026-12-09T15:52:54.247+0000] {subprocess.py:106} INFO -   File "<frozen runpy>", line 88, in _run_code
+[2026-12-09T15:52:54.248+0000] {subprocess.py:106} INFO -   File "/opt/kestrel/kestrel/orchestration/cli.py", line 107, in <module>
+[2026-12-09T15:52:54.250+0000] {subprocess.py:106} INFO -     sys.exit(main())
+[2026-12-09T15:52:54.251+0000] {subprocess.py:106} INFO -              ^^^^^^
+[2026-12-09T15:52:54.253+0000] {subprocess.py:106} INFO -   File "/opt/kestrel/kestrel/orchestration/cli.py", line 103, in main
+[2026-12-09T15:52:54.254+0000] {subprocess.py:106} INFO -     return run_step(args.step)
+[2026-12-09T15:52:54.255+0000] {subprocess.py:106} INFO -            ^^^^^^^^^^^^^^^^^^^
+[2026-12-09T15:52:54.256+0000] {subprocess.py:106} INFO -   File "/opt/kestrel/kestrel/orchestration/cli.py", line 76, in run_step
+[2026-12-09T15:52:54.258+0000] {subprocess.py:106} INFO -     result = func()
+[2026-12-09T15:52:54.259+0000] {subprocess.py:106} INFO -              ^^^^^^
+[2026-12-09T15:52:54.260+0000] {subprocess.py:106} INFO -   File "/opt/kestrel/kestrel/orchestration/tasks_core.py", line 207, in warehouse_load
+[2026-12-09T15:52:54.263+0000] {subprocess.py:106} INFO -     raise RuntimeError(
+[2026-12-09T15:52:54.264+0000] {subprocess.py:106} INFO - RuntimeError: FAIL_ONCE: deliberate failure on try 1. Airflow will retry; try 2 runs the loaders normally and the checksums must match a clean run.
+[2026-12-09T15:52:54.268+0000] {subprocess.py:110} INFO - Command exited with return code 1
+[2026-12-09T15:52:54.281+0000] {taskinstance.py:3313} ERROR - Task failed with exception
+Traceback (most recent call last):
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/taskinstance.py", line 768, in _execute_task
+    result = _execute_callable(context=context, **execute_callable_kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/taskinstance.py", line 734, in _execute_callable
+    return ExecutionCallableRunner(
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/utils/operator_helpers.py", line 252, in run
+    return self.func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/baseoperator.py", line 424, in wrapper
+    return func(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/operators/bash.py", line 276, in execute
+    raise AirflowException(
+airflow.exceptions.AirflowException: Bash command failed. The command returned a non-zero exit code 1.
+[2026-12-09T15:52:54.296+0000] {taskinstance.py:1226} INFO - Marking task as UP_FOR_RETRY. dag_id=kestrel_pipeline, task_id=warehouse_load, run_id=manual__2026-12-09T15:52:03.711333+00:00, execution_date=20261209T155203, start_date=20261209T155253, end_date=20261209T155254
+[2026-12-09T15:52:54.333+0000] {taskinstance.py:341} INFO - ::group::Post task execution logs
+[2026-12-09T15:52:54.334+0000] {standard_task_runner.py:124} ERROR - Failed to execute job 18 for task warehouse_load (Bash command failed. The command returned a non-zero exit code 1.; 379)
+Traceback (most recent call last):
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/task/task_runner/standard_task_runner.py", line 117, in _start_by_fork
+    ret = args.func(args, dag=self.dag)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/cli/cli_config.py", line 49, in command
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/utils/cli.py", line 116, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/cli/commands/task_command.py", line 483, in task_run
+    task_return_code = _run_task_by_selected_method(args, _dag, ti)
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/cli/commands/task_command.py", line 256, in _run_task_by_selected_method
+    return _run_raw_task(args, ti)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/cli/commands/task_command.py", line 341, in _run_raw_task
+    return ti._run_raw_task(
+           ^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/utils/session.py", line 97, in wrapper
+    return func(*args, session=session, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/taskinstance.py", line 3006, in _run_raw_task
+    return _run_raw_task(
+           ^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/taskinstance.py", line 274, in _run_raw_task
+    TaskInstance._execute_task_with_callbacks(
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/taskinstance.py", line 3161, in _execute_task_with_callbacks
+    result = self._execute_task(context, task_orig)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/taskinstance.py", line 3185, in _execute_task
+    return _execute_task(self, context, task_orig)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/taskinstance.py", line 768, in _execute_task
+    result = _execute_callable(context=context, **execute_callable_kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/taskinstance.py", line 734, in _execute_callable
+    return ExecutionCallableRunner(
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/utils/operator_helpers.py", line 252, in run
+    return self.func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/models/baseoperator.py", line 424, in wrapper
+    return func(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/airflow/.local/lib/python3.11/site-packages/airflow/operators/bash.py", line 276, in execute
+    raise AirflowException(
+airflow.exceptions.AirflowException: Bash command failed. The command returned a non-zero exit code 1.
+[2026-12-09T15:52:54.383+0000] {local_task_job_runner.py:266} INFO - Task exited with return code 1
+[2026-12-09T15:52:54.406+0000] {taskinstance.py:3901} INFO - 0 downstream tasks scheduled from follow-on schedule check
+[2026-12-09T15:52:54.410+0000] {local_task_job_runner.py:245} INFO - ::endgroup::

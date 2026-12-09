@@ -1,0 +1,38 @@
+[2026-12-09T15:53:25.293+0000] {local_task_job_runner.py:123} INFO - ::group::Pre task execution logs
+[2026-12-09T15:53:25.308+0000] {taskinstance.py:2614} INFO - Dependencies all met for dep_context=non-requeueable deps ti=<TaskInstance: kestrel_pipeline.warehouse_load manual__2026-12-09T15:52:03.711333+00:00 [queued]>
+[2026-12-09T15:53:25.317+0000] {taskinstance.py:2614} INFO - Dependencies all met for dep_context=requeueable deps ti=<TaskInstance: kestrel_pipeline.warehouse_load manual__2026-12-09T15:52:03.711333+00:00 [queued]>
+[2026-12-09T15:53:25.321+0000] {taskinstance.py:2867} INFO - Starting attempt 2 of 3
+[2026-12-09T15:53:25.331+0000] {taskinstance.py:2890} INFO - Executing <Task(BashOperator): warehouse_load> on 2026-12-09 15:52:03.711333+00:00
+[2026-12-09T15:53:25.337+0000] {standard_task_runner.py:72} INFO - Started process 388 to run task
+[2026-12-09T15:53:25.339+0000] {standard_task_runner.py:104} INFO - Running: ['***', 'tasks', 'run', 'kestrel_pipeline', 'warehouse_load', 'manual__2026-12-09T15:52:03.711333+00:00', '--job-id', '19', '--raw', '--subdir', 'DAGS_FOLDER/kestrel_pipeline.py', '--cfg-path', '/tmp/tmpj1t343i5']
+[2026-12-09T15:53:25.345+0000] {standard_task_runner.py:105} INFO - Job 19: Subtask warehouse_load
+[2026-12-09T15:53:25.395+0000] {task_command.py:467} INFO - Running <TaskInstance: kestrel_pipeline.warehouse_load manual__2026-12-09T15:52:03.711333+00:00 [running]> on host 45a54bc7a2b5
+[2026-12-09T15:53:25.487+0000] {taskinstance.py:3134} INFO - Exporting env vars: AIRFLOW_CTX_DAG_OWNER='ghaydaa' AIRFLOW_CTX_DAG_ID='kestrel_pipeline' AIRFLOW_CTX_TASK_ID='warehouse_load' AIRFLOW_CTX_EXECUTION_DATE='2026-12-09T15:52:03.711333+00:00' AIRFLOW_CTX_TRY_NUMBER='2' AIRFLOW_CTX_DAG_RUN_ID='manual__2026-12-09T15:52:03.711333+00:00'
+[2026-12-09T15:53:25.490+0000] {taskinstance.py:732} INFO - ::endgroup::
+[2026-12-09T15:53:25.502+0000] {subprocess.py:78} INFO - Tmp dir root location: /tmp
+[2026-12-09T15:53:25.504+0000] {subprocess.py:88} INFO - Running command: ['/usr/bin/bash', '-c', '/opt/kestrel-venv/bin/python -m kestrel.orchestration.cli warehouse_load']
+[2026-12-09T15:53:25.511+0000] {subprocess.py:99} INFO - Output:
+[2026-12-09T15:53:25.710+0000] {subprocess.py:106} INFO - [warehouse_load] start  (tasks_core.warehouse_load)
+[2026-12-09T15:53:27.001+0000] {subprocess.py:106} INFO - 1/5  schema ...
+[2026-12-09T15:53:27.064+0000] {subprocess.py:106} INFO -      ddl.sql applied  (0s)
+[2026-12-09T15:53:27.069+0000] {subprocess.py:106} INFO - 2/5  dimensions ...
+[2026-12-09T15:53:32.752+0000] {subprocess.py:106} INFO -      {'dim_tenant': 6, 'dim_tool': 17, 'dim_agent': 21, 'dim_policy': 10, 'policy_tool_allow': 33, 'policy_egress_allow': 19, 'dim_date': 120, 'dim_time': 24, 'source_file_catalogue': 11}  (6s)
+[2026-12-09T15:53:32.754+0000] {subprocess.py:106} INFO - 3/5  activity facts ...
+[2026-12-09T15:55:49.999+0000] {subprocess.py:106} INFO -      {'fact_session': 100000, 'fact_prompt_turn': 407462, 'fact_tool_call': 319361, 'fact_rejected_record': 13591}  (137s)
+[2026-12-09T15:55:50.010+0000] {subprocess.py:106} INFO - 4/5  security facts ...
+[2026-12-09T15:56:24.528+0000] {subprocess.py:106} INFO -      {'fact_network_flow': 42308, 'fact_sandbox_decision': 183477, 'fact_siem_alert': 3754}  (35s)
+[2026-12-09T15:56:24.531+0000] {subprocess.py:106} INFO - 5/5  parquet for Spark ...
+[2026-12-09T15:57:20.744+0000] {subprocess.py:106} INFO -      1,070,151 rows -> /opt/kestrel/data/warehouse_parquet  (23s)
+[2026-12-09T15:57:20.747+0000] {subprocess.py:106} INFO - 
+[2026-12-09T15:57:20.750+0000] {subprocess.py:106} INFO - warehouse ready. Spark can now read it:
+[2026-12-09T15:57:20.751+0000] {subprocess.py:106} INFO -     from kestrel.spark.session import get_spark, read_table
+[2026-12-09T15:57:20.753+0000] {subprocess.py:106} INFO -     spark = get_spark()
+[2026-12-09T15:57:20.755+0000] {subprocess.py:106} INFO -     sessions = read_table(spark, 'fact_session')
+[2026-12-09T15:57:20.761+0000] {subprocess.py:106} INFO - security facts: {'fact_network_flow': 42308, 'fact_sandbox_decision': 183477, 'fact_siem_alert': 3754}
+[2026-12-09T15:57:20.766+0000] {subprocess.py:106} INFO - [warehouse_load] ok in 235s
+[2026-12-09T15:57:20.968+0000] {subprocess.py:110} INFO - Command exited with return code 0
+[2026-12-09T15:57:21.094+0000] {taskinstance.py:341} INFO - ::group::Post task execution logs
+[2026-12-09T15:57:21.097+0000] {taskinstance.py:353} INFO - Marking task as SUCCESS. dag_id=kestrel_pipeline, task_id=warehouse_load, run_id=manual__2026-12-09T15:52:03.711333+00:00, execution_date=20261209T155203, start_date=20261209T155325, end_date=20261209T155721
+[2026-12-09T15:57:21.183+0000] {local_task_job_runner.py:266} INFO - Task exited with return code 0
+[2026-12-09T15:57:21.240+0000] {taskinstance.py:3901} INFO - 1 downstream tasks scheduled from follow-on schedule check
+[2026-12-09T15:57:21.245+0000] {local_task_job_runner.py:245} INFO - ::endgroup::
