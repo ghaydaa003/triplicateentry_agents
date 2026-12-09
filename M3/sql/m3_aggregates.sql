@@ -50,11 +50,15 @@ $$;
 -- stream_events.json stores the record as a JSON string holding JSON, so it
 -- is decoded twice. Returns 0 when there is no usable time: reference files
 -- (agents.csv, tools.csv), unparseable records, malformed timestamps.
+-- Only ISO 8601 times (2026-04-01T00:30:06Z) are trusted. A malformed one such
+-- as '01/04/2026 00:30' WOULD parse, but Postgres reads it month-first as
+-- 4 January, a day that never happened in this data, so it gets 0 instead.
 CREATE OR REPLACE FUNCTION kestrel_reject_date_key(raw_payload text)
 RETURNS integer LANGUAGE plpgsql STABLE AS $$
 DECLARE
     j  jsonb;
     m  text[];
+    t  text;
     ts timestamptz;
 BEGIN
     IF raw_payload IS NULL OR NOT pg_input_is_valid(raw_payload, 'jsonb') THEN
@@ -77,7 +81,10 @@ BEGIN
             ts := kestrel_try_ts(m[1] || ' ' || m[2] || ' 2026 ' || m[3] || '+02');
         END IF;
     ELSE
-        ts := kestrel_try_ts(COALESCE(j ->> 'event_time', j ->> 'flow_time', j ->> 'detected_at'));
+        t := COALESCE(j ->> 'event_time', j ->> 'flow_time', j ->> 'detected_at');
+        IF t ~ '^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}' THEN
+            ts := kestrel_try_ts(t);
+        END IF;
     END IF;
     RETURN kestrel_date_key(ts);
 END

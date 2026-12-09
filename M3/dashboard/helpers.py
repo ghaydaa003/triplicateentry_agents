@@ -130,8 +130,17 @@ VERDICTS = ["allowed", "blocked", "logged_only"]
 @st.cache_data(ttl=3600)
 def _filter_options() -> dict:
     """The choices for each dropdown, read once an hour from the dimensions."""
-    bounds = query("SELECT min(start_time_utc)::date AS lo, max(start_time_utc)::date AS hi "
-                   "FROM fact_session")
+    # Every event day in the warehouse, not only session starts: one sandbox
+    # line lands on 2026-01-30 after the UTC+2 shift, and the stream replays
+    # 2026-04-01. A narrower default would silently drop them.
+    bounds = query("""
+        SELECT min(lo)::date AS lo, max(hi)::date AS hi FROM (
+            SELECT min(start_time_utc) AS lo, max(start_time_utc) AS hi FROM fact_session
+            UNION ALL SELECT min(event_time_utc), max(event_time_utc) FROM fact_sandbox_decision
+            UNION ALL SELECT min(event_time_utc), max(event_time_utc) FROM fact_network_flow
+            UNION ALL SELECT min(event_time_utc), max(event_time_utc) FROM fact_siem_alert
+            UNION ALL SELECT min(event_time_utc), max(event_time_utc) FROM stream_curated_event
+        ) b""")
     # is_canonical only: tn_004 is an alias of tn_003 and never appears in the facts.
     tenants = query("SELECT tenant_id, tenant_name FROM dim_tenant "
                     "WHERE is_canonical ORDER BY tenant_id")
