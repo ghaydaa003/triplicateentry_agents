@@ -1,0 +1,195 @@
+run_query guards: read-only role, sqlglot parser, row cap 1000, timeout 5000 ms, call log /home/mariam/csen1095/triplicateentry_agents/M3/mcp_server/logs/calls.jsonl
+
+=== 0a. list_tables
+{
+  "tables": [
+    {
+      "table": "detection_predictions",
+      "approx_rows": 100000
+    },
+    {
+      "table": "dim_agent",
+      "approx_rows": 0
+    },
+    {
+      "table": "dim_date",
+      "approx_rows": 120
+    },
+    {
+      "table": "dim_policy",
+      "approx_rows": 0
+    },
+    {
+      "table": "dim_tenant",
+      "approx_rows": 0
+    },
+    {
+      "table": "dim_time",
+      "approx_rows": 0
+    }
+  ]
+}
+
+=== 0b. describe_table('fact_session') (first 6 columns)
+{
+  "columns": [
+    {
+      "column": "session_id",
+      "type": "text",
+      "nullable": false
+    },
+    {
+      "column": "tenant_id",
+      "type": "text",
+      "nullable": false
+    },
+    {
+      "column": "agent_id",
+      "type": "text",
+      "nullable": false
+    },
+    {
+      "column": "release_version",
+      "type": "text",
+      "nullable": false
+    },
+    {
+      "column": "agent_sk",
+      "type": "bigint",
+      "nullable": true
+    },
+    {
+      "column": "sandbox_profile_id",
+      "type": "text",
+      "nullable": true
+    }
+  ]
+}
+
+=== BEFORE
+{
+  "columns": [
+    "fact_session_rows"
+  ],
+  "rows": [
+    [
+      100000
+    ]
+  ],
+  "row_count": 1,
+  "truncated": false,
+  "row_cap": 1000
+}
+
+SQL: SELECT tenant_id, count(*) AS sessions FROM fact_session GROUP BY tenant_id ORDER BY tenant_id
+
+=== 1. GOOD: one SELECT
+{
+  "columns": [
+    "tenant_id",
+    "sessions"
+  ],
+  "rows": [
+    [
+      "tn_001",
+      56762
+    ],
+    [
+      "tn_002",
+      15552
+    ],
+    [
+      "tn_003",
+      15417
+    ],
+    [
+      "tn_005",
+      10206
+    ],
+    [
+      "tn_006",
+      2063
+    ]
+  ],
+  "row_count": 5,
+  "truncated": false,
+  "row_cap": 1000
+}
+
+SQL: DROP TABLE fact_session
+
+=== 2. REFUSE: DROP TABLE
+{
+  "refused": true,
+  "reason": "not a SELECT: DROP"
+}
+
+SQL: SELECT 1; DELETE FROM fact_session
+
+=== 3. REFUSE: two statements in one call
+{
+  "refused": true,
+  "reason": "multiple statements (2): only one SELECT per call"
+}
+
+SQL: WITH gone AS (DELETE FROM fact_session RETURNING *) SELECT count(*) FROM gone
+
+=== 4. REFUSE: write hidden in a CTE
+{
+  "refused": true,
+  "reason": "write inside query: DELETE"
+}
+
+SQL: SELECT session_id FROM fact_session
+
+=== 5. EXTRA: row cap
+{
+  "columns": [
+    "session_id"
+  ],
+  "rows": [
+    [
+      "ss_000001"
+    ],
+    [
+      "ss_000002"
+    ],
+    [
+      "ss_000003"
+    ],
+    [
+      "ss_000004"
+    ],
+    [
+      "ss_000005"
+    ],
+    "... 995 more"
+  ],
+  "row_count": 1000,
+  "truncated": true,
+  "row_cap": 1000
+}
+
+SQL: SELECT count(*) FROM generate_series(1, 2000000000) AS g
+
+=== 6. EXTRA: statement timeout
+{
+  "error": "statement timeout (5000 ms): aggregate in SQL or add filters"
+}
+
+=== AFTER
+{
+  "columns": [
+    "fact_session_rows"
+  ],
+  "rows": [
+    [
+      100000
+    ]
+  ],
+  "row_count": 1,
+  "truncated": false,
+  "row_cap": 1000
+}
+
+fact_session unchanged: True
