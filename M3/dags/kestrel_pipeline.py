@@ -55,6 +55,10 @@ BASE_ENV = {
     # task bodies exist. Remove it once the bodies are filled in.
     "KESTREL_STUB": "{{ var.value.get('KESTREL_STUB', '') }}",
     "AIRFLOW_RUN_ID": "{{ run_id }}",
+    # dashboard_prep writes pipeline_run (run_id, started_at, finished_at).
+    # started_at is when the RUN began, not when dashboard_prep ran, so it
+    # comes from the DAG run rather than from the clock inside the task.
+    "AIRFLOW_RUN_STARTED_AT": "{{ dag_run.start_date }}",
     "TRY_NUMBER": "{{ task_instance.try_number }}",
 }
 
