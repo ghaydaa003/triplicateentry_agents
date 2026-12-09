@@ -1,6 +1,6 @@
 """Kestrel security dashboard - home page. Owner: Hesham.
 
-Run from M3/dashboard:   streamlit run app.py
+Run from M3/dashboard:   streamlit run Home.py
 Every .py file in pages/ becomes a page in the sidebar automatically,
 ordered by the number at the start of its name.
 """

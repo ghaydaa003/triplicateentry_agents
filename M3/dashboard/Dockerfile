@@ -20,6 +20,6 @@ COPY . .
 EXPOSE 8501
 
 # 0.0.0.0 = accept connections from outside the container (from your browser).
-CMD ["streamlit", "run", "app.py", \
+CMD ["streamlit", "run", "Home.py", \
      "--server.port", "8501", "--server.address", "0.0.0.0", \
      "--browser.gatherUsageStats", "false"]
