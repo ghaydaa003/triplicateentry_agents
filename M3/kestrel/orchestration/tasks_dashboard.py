@@ -1,17 +1,26 @@
-"""The dashboard_prep task of the Kestrel M3 DAG. Owner: Hesham.
+"""The dashboard_prep task of the Kestrel M3 DAG. Owner: Mariam Hesham.
+
+Replaces Ghaydaa's stub from the M3 skeleton. Already wired to the Airflow
+task id through kestrel/orchestration/cli.py:  dashboard_prep -> dashboard_prep()
 
 Airflow runs it as:   python -m kestrel.orchestration.cli dashboard_prep
-which calls dashboard_prep() below. It can also be run by hand from M3/:
+It can also be run by hand from M3/:
     python kestrel/orchestration/tasks_dashboard.py
+
+pipeline_run is created by sql/m3_tables.sql (Ghaydaa's, applied by the
+airflow-init service). The four aggregate tables are defined in our own
+files, sql/m3_aggregates.sql and sql/m3_aggregates_refresh.sql.
 
 What it does, in ONE transaction (all or nothing):
   1. runs sql/m3_aggregates.sql          -> creates the 4 aggregate tables if missing
   2. runs sql/m3_aggregates_refresh.sql  -> deletes and refills them from the facts
   3. upserts this run into pipeline_run  -> finished_at is the dashboard's "data as of"
 
-Idempotent: the aggregates depend only on the facts, and pipeline_run is keyed
-on run_id with ON CONFLICT, so an Airflow retry updates the row instead of
-adding a second one.
+Idempotent: each aggregate table is cleared (DELETE) and refilled in the same
+transaction, so it depends only on the facts; pipeline_run is keyed on run_id
+with ON CONFLICT, so an Airflow retry updates the row instead of adding one.
+finished_at is written LAST, after the refresh, so "data as of" is never
+fresher than the data.
 """
 from __future__ import annotations
 
@@ -43,13 +52,15 @@ UPSERT_RUN = text("""
 def _run_identity() -> tuple[str, datetime, bool]:
     """(run_id, started_at, from_airflow).
 
-    Airflow passes RUN_ID={{ run_id }} and RUN_STARTED_AT={{ dag_run.start_date }}.
-    Run by hand, there are none: the run gets its own id, manual-<UTC time>,
+    The DAG passes the Airflow run id as AIRFLOW_RUN_ID (RUN_ID is accepted
+    too), and optionally the run's start as AIRFLOW_RUN_STARTED_AT or
+    RUN_STARTED_AT; without it, started_at is the time this task started.
+    Run by hand, there is no run id: the run gets its own, manual-<UTC time>,
     so manual runs never overwrite each other or an Airflow run.
     """
     now = datetime.now(timezone.utc)
-    run_id = os.environ.get("RUN_ID")
-    started = os.environ.get("RUN_STARTED_AT")
+    run_id = os.environ.get("AIRFLOW_RUN_ID") or os.environ.get("RUN_ID")
+    started = os.environ.get("AIRFLOW_RUN_STARTED_AT") or os.environ.get("RUN_STARTED_AT")
     started_at = datetime.fromisoformat(started) if started else now
     if started_at.tzinfo is None:
         started_at = started_at.replace(tzinfo=timezone.utc)
