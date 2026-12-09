@@ -1,0 +1,2 @@
+source,session_id,event_id,event_type,reason
+activity,syn42-rogue-10,syn42-rogue-10-x01,llm.turn,MALFORMED_TIMESTAMP
