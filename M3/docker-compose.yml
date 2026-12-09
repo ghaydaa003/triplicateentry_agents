@@ -1,0 +1,181 @@
+# Kestrel Milestone 3. Owner: Ghaydaa (Team Lead) - ask before editing.
+#
+# The Milestone 2 services are kept exactly as they were (postgres, adminer,
+# kafka, kafka-init) and Airflow is added beside them.
+#
+#   docker compose up -d --build
+#   Airflow   http://localhost:8081   (airflow / airflow)
+#   Adminer   http://localhost:8080   (PostgreSQL / postgres / kestrel x3)
+#   Dashboard http://localhost:8501   (once Hesham's Dockerfile exists)
+#
+# Two databases, deliberately. `postgres` holds the Kestrel warehouse;
+# `airflow-db` holds Airflow's own metadata. Putting Airflow's tables in the
+# kestrel database would show the marker Airflow's internals in list_tables
+# and make the MCP server's answers wrong.
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    AIRFLOW__WEBSERVER__SECRET_KEY: kestrel-m3-not-a-secret
+    PYTHONPATH: /opt/kestrel
+    # Connection settings the team agreed. kestrel/common.py already reads
+    # the first two, so the M2 code runs in here unchanged.
+    DATABASE_URL: postgresql+psycopg2://kestrel:kestrel@postgres:5432/kestrel
+    KAFKA_BOOTSTRAP: kafka:29092
+    KESTREL_DATA_DIR: /opt/kestrel/data
+    JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+  volumes:
+    # The DAG file, where Airflow looks for it.
+    - ./dags:/opt/airflow/dags
+    # The pipeline, mounted rather than copied, so edits need no rebuild.
+    - ./kestrel:/opt/kestrel/kestrel
+    - ./scripts:/opt/kestrel/scripts
+    - ./tests:/opt/kestrel/tests
+    - ./sql:/opt/kestrel/sql
+    - ./data:/opt/kestrel/data
+    - ./run_pipeline.py:/opt/kestrel/run_pipeline.py
+    - ./pytest.ini:/opt/kestrel/pytest.ini
+    # kestrel/common.py sets M1_CURATED_DIR = <package parent>/../M1/data/curated,
+    # which is /opt/M1/data/curated in here. tests/test_idempotency.py SKIPS
+    # without it - and a skip exits 0, so the checks task would go green having
+    # proved nothing. This mount is what stops that.
+    - ../M1:/opt/M1:ro
+  user: "50000:0"
+  depends_on:
+    airflow-db: {condition: service_healthy}
+    postgres: {condition: service_healthy}
+
+services:
+
+  # ---------------------------------------------------------------- M2 stack
+  postgres:
+    image: postgres:16
+    environment: {POSTGRES_USER: kestrel, POSTGRES_PASSWORD: kestrel, POSTGRES_DB: kestrel}
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kestrel -d kestrel"]
+      interval: 5s
+      retries: 10
+
+  adminer:
+    image: adminer
+    ports: ["8080:8080"]
+    depends_on: [postgres]
+
+  kafka:
+    image: apache/kafka:3.8.0
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      retries: 12
+
+  kafka-init:
+    image: apache/kafka:3.8.0
+    depends_on:
+      kafka: {condition: service_healthy}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        T=/opt/kafka/bin/kafka-topics.sh
+        B=kafka:29092
+        $$T --bootstrap-server $$B --create --if-not-exists --topic kestrel.agent.events --partitions 3 --replication-factor 1
+        $$T --bootstrap-server $$B --create --if-not-exists --topic kestrel.agent.events.curated --partitions 1 --replication-factor 1
+        $$T --bootstrap-server $$B --create --if-not-exists --topic kestrel.agent.events.rejected --partitions 1 --replication-factor 1
+        $$T --bootstrap-server $$B --list
+
+  # Applies sql/m3_tables.sql to the kestrel database. Idempotent: every
+  # statement in there is CREATE TABLE IF NOT EXISTS.
+  kestrel-db-init:
+    image: postgres:16
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment: {PGPASSWORD: kestrel}
+    volumes: ["./sql:/sql:ro"]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - psql -h postgres -U kestrel -d kestrel -v ON_ERROR_STOP=1 -f /sql/m3_tables.sql
+
+  # ------------------------------------------------------------- M3: Airflow
+  airflow-db:
+    image: postgres:16
+    environment: {POSTGRES_USER: airflow, POSTGRES_PASSWORD: airflow, POSTGRES_DB: airflow}
+    volumes: [airflow-dbdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      retries: 10
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        airflow db migrate
+        airflow users create --username airflow --password airflow \
+          --firstname Kestrel --lastname Team --role Admin --email team@kestrel.local || true
+        echo "airflow ready"
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports: ["8081:8080"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health || exit 1"]
+      interval: 15s
+      retries: 10
+    depends_on:
+      airflow-db: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      airflow-init: {condition: service_completed_successfully}
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-db: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      airflow-init: {condition: service_completed_successfully}
+
+  # ----------------------------------------------------------- M3: dashboard
+  # Owner: Mariam Hesham. Behind a profile so `docker compose up -d` does not
+  # fail tonight, before dashboard/Dockerfile exists. Once it does, drop the
+  # profiles line, or start it with:
+  #     docker compose --profile dashboard up -d dashboard
+  dashboard:
+    build: ./dashboard
+    profiles: ["dashboard"]
+    ports: ["8501:8501"]
+    environment:
+      DATABASE_URL: postgresql+psycopg2://kestrel:kestrel@postgres:5432/kestrel
+      RO_DATABASE_URL: postgresql+psycopg2://kestrel_ro:kestrel_ro@postgres:5432/kestrel
+    depends_on:
+      postgres: {condition: service_healthy}
+
+volumes:
+  pgdata:
+  airflow-dbdata:

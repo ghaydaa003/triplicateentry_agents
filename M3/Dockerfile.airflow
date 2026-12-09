@@ -1,0 +1,39 @@
+# Airflow for Kestrel Milestone 3. Owner: Ghaydaa (Team Lead).
+#
+# Two environments live in this image on purpose:
+#
+#   Airflow's own Python  - runs the scheduler, the webserver and the DAG file
+#   /opt/kestrel-venv     - runs the pipeline (pandas 3, pyspark 4, pandera...)
+#
+# Keeping them apart means our pinned requirements never have to agree with
+# Airflow's. The DAG only ever shells out to the venv, so it imports nothing
+# from the pipeline and the two never meet.
+#
+# Spark runs in local mode inside this container, so it needs a JRE.
+
+FROM apache/airflow:2.10.5-python3.11
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        openjdk-17-jre-headless \
+    && rm -rf /var/lib/apt/lists/*
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+
+# /opt is root-owned, and the next stage runs as the unprivileged `airflow`
+# user (uid 50000, gid 0), which cannot create directories there. Make the two
+# paths it needs writable BEFORE dropping privileges, or `python -m venv`
+# fails with "Permission denied: '/opt/kestrel-venv'".
+RUN mkdir -p /opt/kestrel-venv /opt/kestrel \
+    && chown -R airflow:root /opt/kestrel-venv /opt/kestrel \
+    && chmod -R g+rwX /opt/kestrel-venv /opt/kestrel
+
+USER airflow
+COPY requirements.txt /tmp/requirements.txt
+RUN python -m venv /opt/kestrel-venv \
+    && /opt/kestrel-venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/kestrel-venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+
+# The pipeline package is mounted at /opt/kestrel/kestrel by
+# docker-compose.yml, not copied in, so an edit on the laptop takes effect on
+# the next task run without a rebuild.
+ENV PYTHONPATH=/opt/kestrel
