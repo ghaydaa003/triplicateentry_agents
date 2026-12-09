@@ -19,6 +19,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 
+# /opt is root-owned, and the next stage runs as the unprivileged `airflow`
+# user (uid 50000, gid 0), which cannot create directories there. Make the two
+# paths it needs writable BEFORE dropping privileges, or `python -m venv`
+# fails with "Permission denied: '/opt/kestrel-venv'".
+RUN mkdir -p /opt/kestrel-venv /opt/kestrel \
+    && chown -R airflow:root /opt/kestrel-venv /opt/kestrel \
+    && chmod -R g+rwX /opt/kestrel-venv /opt/kestrel
+
 USER airflow
 COPY requirements.txt /tmp/requirements.txt
 RUN python -m venv /opt/kestrel-venv \
