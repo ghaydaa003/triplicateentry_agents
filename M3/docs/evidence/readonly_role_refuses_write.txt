@@ -1,0 +1,1 @@
+ERROR:  cannot execute DELETE in a read-only transaction
