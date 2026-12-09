@@ -13,7 +13,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Then copy the app itself (app.py, helpers.py, pages/).
+# Then copy the app itself (Home.py, helpers.py, pages/).
 COPY . .
 
 # Streamlit's port. docker compose maps it to localhost:8501.
