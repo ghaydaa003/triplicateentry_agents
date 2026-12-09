@@ -1,0 +1,5 @@
+pandas==3.1.2
+plotly==7.2.0
+psycopg2-binary==2.9.13
+SQLAlchemy==2.1.10
+streamlit==1.68.0
