@@ -76,9 +76,18 @@ def run_step(step: str) -> int:
     result = func()
     print(f"[{step}] ok in {time.time() - t0:.0f}s", flush=True)
 
-    # A step may return an exit code; None means success. An exception
-    # propagates and Airflow marks the task failed, which is what we want.
-    return 0 if result is None else int(result)
+    # Only an int is an exit code. A step is free to return something else for
+    # its own logging - dashboard_prep returns a dict of row counts per
+    # aggregate table - and that is information, not a status, so it means
+    # success. An earlier version did int(result) on whatever came back and
+    # failed a task that had just done all its work correctly.
+    # Failure is signalled by raising: the exception propagates, the process
+    # exits non-zero, and Airflow marks the task failed.
+    if isinstance(result, bool):
+        return 0 if result else 1
+    if isinstance(result, int):
+        return result
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

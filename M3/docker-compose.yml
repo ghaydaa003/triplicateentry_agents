@@ -191,7 +191,6 @@ services:
   #     docker compose --profile dashboard up -d dashboard
   dashboard:
     build: ./dashboard
-    profiles: ["dashboard"]
     ports: ["8501:8501"]
     environment:
       DATABASE_URL: postgresql+psycopg2://kestrel:kestrel@postgres:5432/kestrel
