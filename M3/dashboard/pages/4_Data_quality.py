@@ -27,15 +27,23 @@ REASONS = ["duplicate_event_id", "unknown_agent_id", "unknown_tenant_id",
            "missing_required_field", "invalid_numeric_range", "late_beyond_watermark",
            "unparseable_record", "schema_violation"]
 
-# Date filter on the event day, plus (by default) the records that have none.
+# Date filter on the event day of the BATCH files, plus (by default) the
+# records that have none. The stream is one replay (1 April), so it is always
+# shown whole: cutting it by date would leave only its undated rejects and give
+# a false 100% rejected rate.
 include_undated = st.checkbox(
     "Include records with no event date", value=True,
     help="Reference files (agents.csv, tools.csv) and rejects whose time could not be read "
          "have no event day. Left in, the totals match the M2 metrics.")
 date_where, params = h.build_where(values, {"date": "m.date_key"})
 cond = date_where.removeprefix("WHERE ")
-where = f"WHERE ({cond} OR m.date_key = 0)" if include_undated else date_where
+keep = [cond, f"m.source_file = '{STREAM_FILE}'"]
+if include_undated:
+    keep.append("m.date_key = 0")
+where = "WHERE (" + " OR ".join(keep) + ")"
 COLS = ["date"]
+st.caption("The date filter applies to the batch files. The Kafka stream is a single replay "
+           "of 1 April and is always counted in full.")
 
 dq = h.query(f"""
     SELECT m.date_key, m.day, m.source_file,

@@ -16,7 +16,7 @@ h.data_as_of()
 
 st.markdown(
     """
-Kestrel runs autonomous AI agents for six tenants inside sandboxes. This dashboard
+Kestrel runs autonomous AI agents for five tenant companies inside sandboxes. This dashboard
 shows what those agents did and where they broke their sandbox policy.
 
 **Read it overview first, then detail** (pages in the sidebar):
