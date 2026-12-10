@@ -8,55 +8,59 @@ and `sql/*.sql`. If one of them changes, change it here too.
 ## 1. The system: containers and data flow
 
 ```mermaid
-flowchart LR
-    subgraph host["Host: the M3 folder"]
-        raw[("data/raw/<br/>11 telemetry files")]
-        m1[("../M1/data/curated<br/>read-only, for the idempotency test")]
-        docs[["docs/metrics.md<br/>docs/evidence/"]]
-        mcp["mcp_server/server.py<br/>list_tables · describe_table · run_query<br/>guards.py: one SELECT, sqlglot parser,<br/>1,000-row cap, 5 s timeout"]
-        log[["mcp_server/logs/calls.jsonl"]]
-        agent(["MCP client / agent"])
-    end
+flowchart TB
+    user(["Analyst"])
+    agent(["MCP client / agent"])
 
     subgraph compose["docker compose"]
-        subgraph airflow["Airflow (image: Dockerfile.airflow)"]
-            web["airflow-webserver<br/>localhost:8081"]
-            sched["airflow-scheduler<br/>LocalExecutor: one BashOperator per task,<br/>/opt/kestrel-venv/bin/python -m kestrel.orchestration.cli &lt;step&gt;"]
-            ainit["airflow-init<br/>one-shot: db migrate, admin user"]
-        end
-        adb[("airflow-db<br/>Airflow metadata only")]
-
-        kafka{{"kafka · localhost:9092<br/>kestrel.agent.events (3 partitions)<br/>kestrel.agent.events.curated<br/>kestrel.agent.events.rejected"}}
-        kinit["kafka-init<br/>one-shot: creates the 3 topics"]
-
-        pg[("postgres · localhost:5432<br/>Kestrel warehouse (volume pgdata)")]
-        dbinit["kestrel-db-init<br/>one-shot: sql/m3_tables.sql,<br/>sql/readonly_role.sql (kestrel_ro)"]
-        adminer["adminer<br/>localhost:8080"]
-
-        dash["dashboard (Streamlit)<br/>localhost:8501<br/>Home + 7 pages"]
+        direction TB
+        web["airflow-webserver<br/>:8081"]
+        sched["airflow-scheduler<br/>runs the DAG"]
+        adb[("airflow-db<br/>Airflow metadata")]
+        kafka{{"kafka :9092<br/>3 topics"}}
+        pg[("postgres :5432<br/>Kestrel warehouse")]
+        dash["dashboard<br/>Streamlit :8501"]
+        adminer["adminer :8080"]
     end
 
-    user(["Analyst"])
+    raw[("M3/data/raw/<br/>11 telemetry files")]
+    docs[["docs/metrics.md<br/>docs/evidence/"]]
+    mcp["mcp_server/server.py<br/>3 tools + guards"]
+    log[["mcp_server/logs/<br/>calls.jsonl"]]
 
-    raw -- "mounted at /opt/kestrel/data" --> sched
-    m1 -- "mounted at /opt/M1" --> sched
-    sched -- "writes" --> docs
+    raw -->|"mounted"| sched
     web --- adb
     sched --- adb
-    ainit --> adb
-    kinit --> kafka
-    sched -- "replay_stream: produce" --> kafka
-    kafka -- "run_consumer: consume" --> sched
-    sched -- "load, upsert, refresh<br/>as kestrel" --> pg
-    dbinit --> pg
+    sched <-->|"replay / consume"| kafka
+    sched -->|"load, refresh<br/>as kestrel"| pg
+    sched -->|"writes"| docs
     adminer --> pg
-    dash -- "SELECT as kestrel<br/>(DATABASE_URL)" --> pg
-    user --> dash
     user --> web
-    agent -- "stdio" --> mcp
-    mcp -- "SELECT as kestrel_ro<br/>(RO_DATABASE_URL), read-only session" --> pg
+    user --> dash
+    dash -->|"SELECT"| pg
+    agent -->|"stdio"| mcp
+    mcp -->|"SELECT as kestrel_ro<br/>read-only"| pg
     mcp --> log
 ```
+
+| Service (`docker-compose.yml`) | Port | What it does |
+| --- | --- | --- |
+| `postgres` | 5432 | The Kestrel warehouse (volume `pgdata`) |
+| `kafka` | 9092 (inside: `kafka:29092`) | Topics `kestrel.agent.events` (3 partitions), `kestrel.agent.events.curated`, `kestrel.agent.events.rejected` |
+| `airflow-webserver` | 8081 | The Airflow UI (`airflow` / `airflow`) |
+| `airflow-scheduler` | — | LocalExecutor. One `BashOperator` per task, each running `/opt/kestrel-venv/bin/python -m kestrel.orchestration.cli <step>` |
+| `airflow-db` | — | Airflow's own metadata, kept out of the warehouse |
+| `dashboard` | 8501 | Streamlit, built from `dashboard/Dockerfile`; queries the warehouse as `kestrel` (`DATABASE_URL`) |
+| `adminer` | 8080 | Database browser |
+| `airflow-init` | one-shot | `airflow db migrate`, creates the admin user |
+| `kafka-init` | one-shot | Creates the three topics |
+| `kestrel-db-init` | one-shot | Applies `sql/m3_tables.sql` and `sql/readonly_role.sql` (the `kestrel_ro` role) |
+
+The scheduler sees the host folders through mounts: `data/` at
+`/opt/kestrel/data`, `docs/` at `/opt/kestrel/docs`, `sql/` at
+`/opt/kestrel/sql`, and `../M1` read-only at `/opt/M1` for the idempotency test.
+The MCP guards: exactly one SELECT, checked by a parser (sqlglot); a 1,000-row
+cap; a 5 s statement timeout; every call logged.
 
 **Two Postgres databases, on purpose.** `postgres` is the Kestrel warehouse.
 `airflow-db` holds only Airflow's own metadata, so Airflow's internal tables
