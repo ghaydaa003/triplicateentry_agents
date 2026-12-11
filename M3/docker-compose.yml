@@ -42,6 +42,10 @@ x-airflow-common: &airflow-common
     - ./scripts:/opt/kestrel/scripts
     - ./tests:/opt/kestrel/tests
     - ./sql:/opt/kestrel/sql
+    # Nehad's MCP server. Mounted so `pytest` can collect
+    # tests/test_mcp_guards.py and so the guard demo can be run in the
+    # container rather than needing Python on the host.
+    - ./mcp_server:/opt/kestrel/mcp_server
     - ./data:/opt/kestrel/data
     # scripts/write_metrics_doc.py writes docs/metrics.md, and the evidence
     # files land under docs/evidence. Without this mount the directory does
@@ -55,7 +59,14 @@ x-airflow-common: &airflow-common
     # without it - and a skip exits 0, so the checks task would go green having
     # proved nothing. This mount is what stops that.
     - ../M1:/opt/M1:ro
-  user: "50000:0"
+  # On Linux and WSL the bind-mounted logs/, data/ and docs/ belong to the
+  # host user, and a container running as uid 50000 cannot write to them:
+  # Airflow dies with "Permission denied: /opt/airflow/logs/scheduler".
+  # Set AIRFLOW_UID to your own id and the problem disappears without any
+  # chmod - see the README's Linux/WSL note. On Windows and macOS Docker
+  # Desktop handles ownership itself, AIRFLOW_UID is unset, and this falls
+  # back to 50000, which is what the image expects.
+  user: "${AIRFLOW_UID:-50000}:0"
   depends_on:
     airflow-db: {condition: service_healthy}
     postgres: {condition: service_healthy}
@@ -155,6 +166,12 @@ services:
     entrypoint: ["/bin/bash", "-c"]
     command:
       - |
+        # set -e matters: without it this script carried on after `airflow db
+        # migrate` failed, printed "airflow ready" and exited 0, so the
+        # webserver and scheduler started against an empty metadata database
+        # and died with "You need to initialize the database". Fail here,
+        # where the cause is visible, rather than two containers later.
+        set -e
         airflow db migrate
         airflow users create --username airflow --password airflow \
           --firstname Kestrel --lastname Team --role Admin --email team@kestrel.local || true

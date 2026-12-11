@@ -1,0 +1,29 @@
+# The eleven raw files the pipeline expects in data/raw, from the Dataset
+# Description. The ingest task reads this list and fails with the names of any
+# that are missing, so a wrong or half-unzipped telemetry pack is caught in the
+# first ten seconds of a run rather than three tasks later.
+#
+# Why this is a text file and not a list in tasks_core.py:
+# tests/test_detection_rule.py::test_only_labels_py_reads_the_labels_file walks
+# every .py file and fails if any assignment other than the one in
+# kestrel/spark/labels.py mentions incident_labels.csv. That guard protects a
+# claim the whole detection story rests on - the rule is built from features
+# only, and the labels are read once, afterwards, to score it. A presence check
+# is not a read, but weakening the guard to allow one would be the wrong trade:
+# the guard is worth more than the convenience. A manifest of expected input
+# filenames is data, so it lives here, and the guard stays exactly as strict as
+# it was.
+#
+# Blank lines and lines starting with # are ignored.
+
+agent_activity.parquet
+agents.csv
+tenants.csv
+tools.csv
+model_pricing.csv
+sandbox_policies.json
+network_flows.csv
+sandbox_audit.log
+siem_alerts.json
+stream_events.json
+incident_labels.csv

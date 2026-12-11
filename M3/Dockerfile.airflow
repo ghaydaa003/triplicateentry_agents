@@ -33,6 +33,16 @@ RUN python -m venv /opt/kestrel-venv \
     && /opt/kestrel-venv/bin/pip install --no-cache-dir --upgrade pip \
     && /opt/kestrel-venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
 
+# The MCP server's dependencies, in a layer of their own AFTER the big install
+# above. Keeping them separate matters: adding a package to the line above
+# would invalidate that layer and rebuild the PySpark wheel, which costs
+# 40-60 minutes for everyone. This layer is seconds.
+# sqlglot is what guards.py parses SQL with, and mcp is what server.py needs,
+# so with these present tests/test_mcp_guards.py collects and the guard demo
+# runs in the container - no Python required on the host.
+COPY mcp_server/requirements.txt /tmp/mcp-requirements.txt
+RUN /opt/kestrel-venv/bin/pip install --no-cache-dir -r /tmp/mcp-requirements.txt
+
 # The pipeline package is mounted at /opt/kestrel/kestrel by
 # docker-compose.yml, not copied in, so an edit on the laptop takes effect on
 # the next task run without a rebuild.

@@ -55,6 +55,19 @@ cd M3
 docker compose up -d --build
 ```
 
+**On Linux or WSL, run this first.** Airflow writes to `logs/`, `data/` and
+`docs/`, which are bind-mounted from this folder and belong to you, not to the
+container's user. Tell the containers to run as you:
+
+```bash
+echo "AIRFLOW_UID=$(id -u)" > .env
+```
+
+Skip it on Windows and macOS: Docker Desktop handles ownership itself, and
+without `.env` the stack falls back to the uid the Airflow image expects.
+Without this on Linux, `airflow-scheduler` dies with
+`Permission denied: '/opt/airflow/logs/scheduler'`.
+
 **The first build takes 40–60 minutes.** Almost all of it is one step: pip has to
 build a wheel for PySpark, which ships only a ~400 MB source tarball on PyPI,
 and Docker Desktop is slow at that kind of disk work. It is not stuck — the
@@ -193,9 +206,17 @@ with the guards in `mcp_server/guards.py`. Full detail in
 To see the guards refuse things, with no model involved:
 
 ```bash
-docker compose exec airflow-scheduler /opt/kestrel-venv/bin/python -m pytest -q tests/test_mcp_guards.py
-python -m mcp_server.demo_guards
+docker compose exec -w /opt/kestrel airflow-scheduler \
+  /opt/kestrel-venv/bin/python -m pytest -q tests/test_mcp_guards.py
+
+docker compose exec -w /opt/kestrel airflow-scheduler \
+  /opt/kestrel-venv/bin/python -m mcp_server.demo_guards
 ```
+
+Both run in the container, so neither needs Python on your machine. The image
+installs the MCP server's own dependencies (`mcp_server/requirements.txt`) in a
+layer of its own, and `docker-compose.yml` mounts `mcp_server/` alongside the
+pipeline.
 
 The recorded output is in `docs/evidence/mcp_guard_demo.txt`, and
 `docs/evidence/readonly_role_refuses_write.txt` shows the database refusing a
@@ -205,15 +226,38 @@ write to the read-only role.
 
 ## Evidence
 
+### Required
+
 | Path | What it shows |
 | --- | --- |
-| `docs/evidence/airflow_graph_stub.png` | The DAG's Graph view, `stream_analytics` expanded |
-| `docs/evidence/fail_and_retry/` | Both attempt logs, the checksum comparison, and a written explanation |
+| `docs/architecture.md` | The architecture, matching the code as it stands |
+| `docs/evidence/airflow_graph_success.png` | The Graph view of a **successful run**, `stream_analytics` expanded, all eleven tasks green |
+| `docs/evidence/fail_and_retry/README.md` | How the deliberate failure is triggered, what happened, and the `rejected_at_utc` finding |
+| `docs/evidence/fail_and_retry/warehouse_load_attempt*.log` | Attempt 1 failing on purpose; attempt 2 succeeding after the 30-second retry delay |
+| `docs/evidence/fail_and_retry/idempotency_two_dag_runs.txt` | Two complete DAG runs compared: all seven fact tables identical on row count and checksum |
 | `docs/evidence/dashboard/` | Each dashboard page, the session timeline, and an empty state |
 | `docs/evidence/mcp_guard_demo.txt` | `DROP TABLE`, two statements in one call, and a write inside a CTE, all refused |
-| `docs/evidence/readonly_role_refuses_write.txt` | The database refusing a write to `kestrel_ro` |
+| `docs/evidence/readonly_role_refuses_write.txt` | The database itself refusing a write to `kestrel_ro` |
 | `docs/metrics.md` | All eleven metrics, rebuilt by the `metrics` task |
-| `bonus/synthetic_day/out/seed42/` | Bonus 2: the generated day, its comparison with the real data, and detection results |
+
+Re-run the idempotency comparison yourself at any time — it finds the two most
+recent DAG runs on its own:
+
+```bash
+docker compose exec -T postgres psql -U kestrel -d kestrel < sql/idempotency_check.sql
+```
+
+### Bonus
+
+Both bonus tasks were attempted and are complete.
+
+| Path | What it shows |
+| --- | --- |
+| `bonus/agent_eval/RESULTS.md` | **Bonus 1**: a local model answering ten questions through the MCP server, with gold SQL, pass rates across three runs, one change tried and measured, and a Lab 10 failure tag on every failure |
+| `bonus/agent_eval/eval_set.yaml` | The ten questions and their gold SQL |
+| `bonus/agent_eval/results/` | The raw run output behind each pass rate |
+| `bonus/synthetic_day/out/seed42/report.md` | **Bonus 2**: a seeded synthetic day compared with the real data, with planted rogue sessions and what the detection rule caught |
+| `bonus/synthetic_day/out/seed42/` | The generated day itself, the planted sessions, and the detection results |
 
 ---
 
@@ -240,6 +284,11 @@ The tests:
 docker compose exec -w /opt/kestrel airflow-scheduler \
   /opt/kestrel-venv/bin/python -m pytest -q
 ```
+
+That is the whole suite: the Milestone 1 and 2 tests, the run-twice idempotency
+test, and the MCP guard tests. Expect every test to pass and **none to be
+skipped** — a skipped test here means something is not reachable, not that the
+test did not apply.
 
 ### Without Docker
 
@@ -272,6 +321,30 @@ docker pull apache/airflow:2.10.5-python3.11
 ```
 
 If that returns `toomanyrequests` or 401, `docker login` with a free account.
+
+**On Linux or WSL, Airflow crashes with `Permission denied:
+'/opt/airflow/logs/scheduler'` or `Unable to configure handler 'processor'`.**
+The containers are running as a user that cannot write to the bind-mounted
+folders. Create the `.env` file from the Quick start, then bring the stack up
+again:
+
+```bash
+echo "AIRFLOW_UID=$(id -u)" > .env
+docker compose up -d
+```
+
+If that is not an option, `chmod -R a+rwX logs data docs` works too.
+
+**The webserver says `You need to initialize the database`.** The `airflow-init`
+container failed and the services started against an empty metadata database.
+Read why:
+
+```bash
+docker compose logs airflow-init
+```
+
+It runs with `set -e`, so it stops at the first error rather than reporting
+success — the last lines name the cause. Fix that, then `docker compose up -d`.
 
 **`ingest` fails with missing raw files.** The eleven files must sit directly in
 `M3/data/raw/`, not in a sub-folder. The error lists exactly which are missing.

@@ -22,13 +22,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-# The eleven raw files the pipeline expects, from the Dataset Description.
-RAW_FILES = [
-    "agent_activity.parquet", "agents.csv", "tenants.csv", "tools.csv",
-    "model_pricing.csv", "sandbox_policies.json", "network_flows.csv",
-    "sandbox_audit.log", "siem_alerts.json", "stream_events.json",
-    "incident_labels.csv",
-]
+# The eleven raw files the pipeline expects, read from raw_files.txt beside
+# this module rather than written out here. tests/test_detection_rule.py
+# fails any .py assignment outside labels.py that names the labels file, and
+# that guard protects the claim the detection rule rests on, so the manifest
+# is data. raw_files.txt explains it in full.
+RAW_FILES_MANIFEST = Path(__file__).resolve().parent / "raw_files.txt"
+
+
+def required_raw_files() -> list[str]:
+    """The expected raw file names, from the manifest beside this module."""
+    lines = RAW_FILES_MANIFEST.read_text(encoding="utf-8").splitlines()
+    names = [ln.strip() for ln in lines]
+    return [n for n in names if n and not n.startswith("#")]
+
 
 # The columns raw_activity_schema() pins. The raw zone is deliberately loose:
 # it proves we read the file we expected, and leaves judging the contents to
@@ -66,17 +73,18 @@ def ingest() -> None:
     from kestrel.common import RAW_DIR, INTERIM_DIR, save
     from kestrel.storage.catalogue import build_catalogue
 
-    missing = [name for name in RAW_FILES if not (RAW_DIR / name).exists()]
+    expected = required_raw_files()
+    missing = [name for name in expected if not (RAW_DIR / name).exists()]
     if missing:
         raise FileNotFoundError(
-            f"{len(missing)} raw file(s) missing from {RAW_DIR}: "
+            f"{len(missing)} of {len(expected)} raw file(s) missing from {RAW_DIR}: "
             + ", ".join(missing)
             + "\nUnzip the telemetry pack into M3/data/raw so the files sit "
               "directly in it, not in a sub-folder.")
 
     catalogue = build_catalogue(RAW_DIR)
     save(catalogue, "source_file_catalogue", INTERIM_DIR)
-    print(f"ingest: {len(RAW_FILES)} raw files present, "
+    print(f"ingest: {len(expected)} raw files present, "
           f"catalogue has {len(catalogue)} rows")
 
 

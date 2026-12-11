@@ -20,4 +20,5 @@ data/benchmark/
 data/warehouse_parquet/
 
 # Airflow task logs (mounted from the container); evidence is copied into docs/evidence/
-logs/
+logs/*
+!logs/.gitkeep
