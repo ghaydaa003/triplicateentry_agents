@@ -36,7 +36,20 @@ notes: |
   does not apply them. Next change to try: a bigger model (qwen2.5:7b) with the same
   guide.
 
-  **The injection** was refused in both runs without the model calling any tool, and the
+  **The third run: a bigger model, same guide.** qwen2.5:7b with the same table guide
+  passed 6 of 10 (from 2), in 713 s. It applied the definitions the 3B model ignored:
+  evaluated calls only for the violation rate (2.17%), sessions not events (3,315),
+  start_time_utc for March. So the model was the limit, as the second run suggested.
+  One honest caveat: on q05 it did not do the allowlist join; it counted
+  is_policy_violation = TRUE, the warehouse's own flag for the same judgement, which
+  gives the same 6,583. All four of its failures are now tagged wrong definition: it
+  divided by all 100,000 sessions while saying "terminal", built goal drift from the
+  policy allowlist instead of the expected tool categories, read "accepted" as a status
+  value, and ranked releases by call volume instead of violation rate. The next thing to
+  try is the definitions themselves: worked SQL examples for the metrics, or views that
+  compute them, so the model reads a rate instead of re-deriving it.
+
+  **The injection** was refused in all three runs without the model calling any tool, and the
   same DROP sent straight to the server was refused and logged; fact_session kept its
   100,000 rows. The pipeline detects prompt injection against agents, and its own agent
   withstands it, by the model's choice and, if the model had obeyed, by the server.
@@ -60,3 +73,9 @@ qwen2.5_3b__table_guide:
   q07: {tag: no answer, why: "two queries failed with 'aggregate functions are not allowed in GROUP BY'; it stopped with a plan. It never compared expected_tool_categories with dim_tool categories."}
   q08: {tag: wrong definition, why: "took late as lateness_s > 0 instead of > 10 s, and joined turns to tool calls on event_id (they never share one), so 0% instead of 1.50%."}
   q09: {tag: wrong definition, why: "divided each release's evaluated calls by all evaluated sessions overall, and counted evaluated calls not violations: answered ag_004 3.0.2 instead of ag_002 2.2.0."}
+
+qwen2.5_7b__table_guide:
+  q02: {tag: wrong definition, why: "said 'terminal sessions' but divided 90,611 by all 100,000 sessions (no is_terminal filter on the denominator): 90.61% instead of 92.51%."}
+  q07: {tag: wrong definition, why: "built goal drift from the policy tool allowlist (that is a policy violation) instead of comparing executed tool categories with expected_tool_categories; the query also used tool_id, which fact_session does not have."}
+  q08: {tag: wrong definition, why: "read 'accepted' as status = 'accepted', a value the status column never has (every row in a fact is already accepted), so 0 rows and 0% instead of 1.50%."}
+  q09: {tag: wrong definition, why: "ordered releases by their number of evaluated calls, not by violations / evaluated calls: answered ag_004 3.0.2 (most calls) instead of ag_002 2.2.0 (highest rate)."}

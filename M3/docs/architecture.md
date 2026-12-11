@@ -172,4 +172,5 @@ an empty state when a filter matches nothing.
 
 | Folder | What it is |
 | --- | --- |
+| `bonus/agent_eval/` | Bonus 1 (Hesham): a local model (Ollama, `qwen2.5`) as an MCP client of `mcp_server/server.py`, answering 10 eval questions with gold SQL (`eval_set.yaml`); results and failure tags in `RESULTS.md`. It reaches the warehouse only through the MCP server, as `kestrel_ro` |
 | `bonus/synthetic_day/` | Bonus 2 (Nehad): a seeded, Poisson-fitted synthetic day with planted rogue sessions, run through the M2 detection rules; outputs in `out/seed42/` |
