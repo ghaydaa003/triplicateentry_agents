@@ -28,6 +28,11 @@ x-airflow-common: &airflow-common
     # the first two, so the M2 code runs in here unchanged.
     DATABASE_URL: postgresql+psycopg2://kestrel:kestrel@postgres:5432/kestrel
     KAFKA_BOOTSTRAP: kafka:29092
+    # The MCP server's read-only connection. Needed here because the guard
+    # demo and the MCP tests run inside these containers; without it
+    # server.py falls back to its localhost default, which inside a
+    # container is the container itself, not Postgres.
+    RO_DATABASE_URL: postgresql+psycopg2://kestrel_ro:kestrel_ro@postgres:5432/kestrel
     KESTREL_DATA_DIR: /opt/kestrel/data
     JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
   volumes:
