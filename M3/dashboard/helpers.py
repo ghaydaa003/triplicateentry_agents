@@ -80,6 +80,29 @@ def query(sql: str, params: dict | None = None) -> pd.DataFrame:
         return pd.read_sql(text(sql), conn, params=params or {})
 
 
+def warehouse_ready() -> bool:
+    """True once the pipeline has built the warehouse (fact_session exists).
+
+    Not cached, so a page notices the first pipeline run as soon as it lands.
+    """
+    try:
+        with get_engine().connect() as conn:
+            return bool(conn.execute(
+                text("SELECT to_regclass('public.fact_session') IS NOT NULL")).scalar())
+    except Exception:              # database not reachable yet: treat as not ready
+        return False
+
+
+def require_warehouse() -> None:
+    """Stop the page with a clear message instead of a database error when the
+    warehouse is still empty (a clean clone before the first DAG run)."""
+    if not warehouse_ready():
+        st.info("The warehouse is empty: no pipeline run has built it yet. Trigger the "
+                "**kestrel_pipeline** DAG in Airflow (http://localhost:8081), wait for it to "
+                "finish, then reload this page.")
+        st.stop()
+
+
 def data_as_of() -> None:
     """Show when the pipeline last finished, at the top of the page.
 
@@ -96,6 +119,7 @@ def data_as_of() -> None:
 
     if ts is None:
         st.caption("⏱️ No pipeline run recorded yet")
+        require_warehouse()        # stops the page here if there is nothing to show
         return
     ts = pd.Timestamp(ts)
     ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
@@ -162,6 +186,7 @@ def sidebar_filters() -> dict:
     "version": [...], "tool": [...], "event_type": [...], "verdict": [...]}.
     An empty list means "no filter" (everything), not "nothing".
     """
+    require_warehouse()            # pages that skip data_as_of() still stop cleanly
     opt = _filter_options()
     sb = st.sidebar
     sb.header("Filters")
