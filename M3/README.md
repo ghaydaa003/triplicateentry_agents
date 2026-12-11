@@ -50,16 +50,12 @@ From a clean clone, three steps.
 
 ### 1. Start everything
 
-```bash
-cd M3
-docker compose up -d --build
-```
-
 **On Linux or WSL, run this first.** Airflow writes to `logs/`, `data/` and
 `docs/`, which are bind-mounted from this folder and belong to you, not to the
 container's user. Tell the containers to run as you:
 
 ```bash
+cd M3
 echo "AIRFLOW_UID=$(id -u)" > .env
 ```
 
@@ -67,6 +63,10 @@ Skip it on Windows and macOS: Docker Desktop handles ownership itself, and
 without `.env` the stack falls back to the uid the Airflow image expects.
 Without this on Linux, `airflow-scheduler` dies with
 `Permission denied: '/opt/airflow/logs/scheduler'`.
+
+```bash
+docker compose up -d --build
+```
 
 **The first build takes 40–60 minutes.** Almost all of it is one step: pip has to
 build a wheel for PySpark, which ships only a ~400 MB source tarball on PyPI,
