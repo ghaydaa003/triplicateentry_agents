@@ -177,8 +177,8 @@ services:
         # and died with "You need to initialize the database". Fail here,
         # where the cause is visible, rather than two containers later.
         set -e
-        airflow db migrate
-        airflow users create --username airflow --password airflow \
+        /entrypoint airflow db migrate
+        /entrypoint airflow users create --username airflow --password airflow \
           --firstname Kestrel --lastname Team --role Admin --email team@kestrel.local || true
         echo "airflow ready"
     restart: "no"
