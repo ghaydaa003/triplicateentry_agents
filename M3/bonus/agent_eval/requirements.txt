@@ -1,0 +1,6 @@
+# Bonus 1 agent and eval. Install together with the MCP server's own requirements:
+#   pip install -r mcp_server/requirements.txt -r bonus/agent_eval/requirements.txt
+mcp>=1.2
+openai>=1.40
+pyyaml>=6
+psycopg2-binary
