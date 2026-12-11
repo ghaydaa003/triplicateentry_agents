@@ -170,7 +170,7 @@ triggered and what it proved.
 
 ## The dashboard
 
-Seven pages, reading the aggregate tables that `dashboard_prep` refreshes, and
+Eight pages, reading the aggregate tables that `dashboard_prep` refreshes, and
 the facts directly where a page needs filters finer than an aggregate's grain.
 
 | Page | The question it answers |
